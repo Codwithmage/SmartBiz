@@ -15,6 +15,9 @@ export function NotificationProvider({ children }) {
 
   // 1. Save / Re-assign Push Token via Supabase RPC
   const savePushTokenToSupabase = async (token) => {
+    // No internet: skip. It will be saved the next time the app opens online.
+    if (!navigator.onLine) return;
+
     try {
       const {
         data: { user },
@@ -93,7 +96,7 @@ export function NotificationProvider({ children }) {
     const { data: authListener } = supabase.auth.onAuthStateChange(
       async (event, session) => {
         if ((event === "SIGNED_IN" || event === "INITIAL_SESSION") && session?.user) {
-          if (Notification.permission !== "denied") {
+          if (Notification.permission !== "denied" && navigator.onLine) {
             requestPushPermission();
           }
         }

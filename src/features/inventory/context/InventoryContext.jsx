@@ -54,9 +54,15 @@ function InventoryProvider({ children }) {
       if (error) throw error;
 
       if (data) {
-        // Cache fetched products locally in IndexedDB safely
+        // Keep a fresh copy on the device (marked as already uploaded)
         if (offlineDb?.products) {
-          await offlineDb.products.bulkPut(data);
+          const existing = await offlineDb.products
+            .where({ business_id: businessId })
+            .toArray();
+          // remove old downloaded copies, but never anything still waiting to upload
+          const oldKeys = existing.filter((p) => p.synced !== 0).map((p) => p.id);
+          await offlineDb.products.bulkDelete(oldKeys);
+          await offlineDb.products.bulkPut(data.map((p) => ({ ...p, synced: 1 })));
         }
         setProducts(data);
       }
@@ -110,8 +116,12 @@ function InventoryProvider({ children }) {
       if (error) throw error;
 
       if (data) {
-        // Safe check before caching categories in IndexedDB
+        // Keep a fresh copy on the device
         if (offlineDb?.categories) {
+          const existing = await offlineDb.categories
+            .where({ business_id: businessId })
+            .toArray();
+          await offlineDb.categories.bulkDelete(existing.map((c) => c.id));
           await offlineDb.categories.bulkPut(data);
         }
         setCategories(data);
@@ -193,7 +203,7 @@ function InventoryProvider({ children }) {
     // Cache the newly created product in IndexedDB safely
     if (data) {
       if (offlineDb?.products) {
-        await offlineDb.products.put(data);
+        await offlineDb.products.put({ ...data, synced: 1 });
       }
       setProducts((prev) => [data, ...prev]);
     }

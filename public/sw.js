@@ -1,3 +1,102 @@
+/* Smart Biz service worker
+   Part 1: lets the app open with no internet by keeping a copy of the app files on the device.
+   Part 2 (bottom of file): push notifications. Supabase (your data) is never cached here. */
+
+const CACHE = "smartbiz-app-v1";
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(CACHE);
+      try {
+        // Save the home page and every script/style file it uses
+        const res = await fetch("/", { cache: "reload" });
+        const html = await res.clone().text();
+        await cache.put("/index.html", res);
+
+        const urls = new Set();
+        const pattern = /(?:src|href)=["'](\/[^"']+)["']/g;
+        let match;
+        while ((match = pattern.exec(html))) {
+          const u = match[1];
+          if (u.startsWith("/assets/") || /\.(js|css|svg|png|webp|ico|webmanifest)$/.test(u)) {
+            urls.add(u);
+          }
+        }
+        await Promise.all([...urls].map((u) => cache.add(u).catch(() => {})));
+      } catch (err) {
+        // Offline during install: the app will be saved the next time it is opened online
+      }
+      await self.skipWaiting();
+    })()
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      const names = await caches.keys();
+      await Promise.all(names.filter((n) => n !== CACHE).map((n) => caches.delete(n)));
+      await self.clients.claim();
+    })()
+  );
+});
+
+function fetchWithTimeout(request, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timeout")), ms);
+    fetch(request).then(
+      (res) => { clearTimeout(timer); resolve(res); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
+
+async function handleNavigation(request) {
+  const cache = await caches.open(CACHE);
+  try {
+    // On a weak connection, give up after 4 seconds and use the saved copy
+    const res = await fetchWithTimeout(request, 4000);
+    if (res.ok) cache.put("/index.html", res.clone());
+    return res;
+  } catch (err) {
+    return (await cache.match("/index.html")) || Response.error();
+  }
+}
+
+async function handleAsset(request) {
+  const cache = await caches.open(CACHE);
+  const hit = await cache.match(request);
+  if (hit) return hit;
+  try {
+    const res = await fetch(request);
+    if (res.ok && res.type === "basic") cache.put(request, res.clone());
+    return res;
+  } catch (err) {
+    return Response.error();
+  }
+}
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return; // leave Supabase etc. alone
+  if (url.pathname.startsWith("/_vercel")) return;
+
+  if (req.mode === "navigate") {
+    event.respondWith(handleNavigation(req));
+    return;
+  }
+  event.respondWith(handleAsset(req));
+});
+
+
+/* ------------------------------------------------------------------
+   PUSH NOTIFICATIONS (your original code, unchanged)
+   ------------------------------------------------------------------ */
+
 // Listen for incoming background push events from Supabase
 self.addEventListener("push", (event) => {
   if (!event.data) return;

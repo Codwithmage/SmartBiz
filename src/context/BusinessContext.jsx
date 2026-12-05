@@ -10,6 +10,7 @@ import {
 import supabase from "../supabase/SupabaseClient";
 import { useAuth } from "./AuthContext";
 import { getBusiness } from "../features/business/services/businessService";
+import { saveCache, readCache } from "../offline/cache";
 
 const BusinessContext = createContext(null);
 
@@ -20,6 +21,11 @@ export function BusinessProvider({ children }) {
 
   const userId = user?.id;
 
+  // Keep a copy of the business on this device so the app opens offline
+  useEffect(() => {
+    if (business && userId) saveCache(`business:${userId}`, business);
+  }, [business, userId]);
+
   const loadBusiness = useCallback(async () => {
     if (!userId) {
       setBusiness(null);
@@ -28,6 +34,18 @@ export function BusinessProvider({ children }) {
     }
 
     setLoading(true);
+
+    const cacheKey = `business:${userId}`;
+
+    // Offline: use the business details saved on this device
+    if (!navigator.onLine) {
+      const cached = readCache(cacheKey);
+      if (cached) {
+        setBusiness(cached);
+        setLoading(false);
+        return cached;
+      }
+    }
 
     try {
       // 1. If user has a linked business_id (Cashiers / Managers / Linked Owners)
@@ -50,6 +68,13 @@ export function BusinessProvider({ children }) {
 
       if (error) {
         console.error("Failed to load business:", error);
+        // Connection problem: fall back to the copy saved on this device
+        const cached = readCache(cacheKey);
+        if (cached) {
+          setBusiness(cached);
+          setLoading(false);
+          return cached;
+        }
         setBusiness(null);
         setLoading(false);
         return null;
@@ -63,6 +88,12 @@ export function BusinessProvider({ children }) {
       return validBusiness;
     } catch (err) {
       console.error("Unexpected error fetching business:", err);
+      const cached = readCache(cacheKey);
+      if (cached) {
+        setBusiness(cached);
+        setLoading(false);
+        return cached;
+      }
       setBusiness(null);
       setLoading(false);
       return null;

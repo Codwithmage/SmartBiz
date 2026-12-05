@@ -7,6 +7,7 @@ import router from "./app/router";
 import "./index.css";
 
 import AppProviders from "./providers/AppProviders";
+import { registerServiceWorker } from "./offline/registerServiceWorker";
 
 ReactDOM.createRoot(document.getElementById("root")).render(
   <AppProviders>
@@ -14,3 +15,5 @@ ReactDOM.createRoot(document.getElementById("root")).render(
     <Analytics />
   </AppProviders>
 );
+
+registerServiceWorker();

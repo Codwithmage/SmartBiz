@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState, useMemo, useCallback } from "react";
 import supabase from "../supabase/SupabaseClient";
+import { saveCache, readCache, clearAllCache } from "../offline/cache";
 
 export const AuthContext = createContext(null);
 
@@ -25,6 +26,15 @@ export function AuthProvider({ children }) {
       business_id: metaBizId,
     };
 
+    // The profile saved on this device from the last time we were online
+    const cachedProfile = readCache(`profile:${userId}`);
+
+    // No internet: use the saved profile straight away (no waiting)
+    if (!navigator.onLine && cachedProfile) {
+      setProfile(cachedProfile);
+      return cachedProfile;
+    }
+
     try {
       const { data, error } = await supabase
         .from("profiles")
@@ -33,16 +43,20 @@ export function AuthProvider({ children }) {
         .maybeSingle();
 
       if (data && !error) {
+        saveCache(`profile:${userId}`, data);
         setProfile(data);
         return data;
       }
 
-      setProfile(fallback);
-      return fallback;
+      // Request failed (e.g. no internet): keep the real role instead of guessing "CASHIER"
+      const chosen = error && cachedProfile ? cachedProfile : fallback;
+      setProfile(chosen);
+      return chosen;
     } catch (err) {
       console.error("Profile exception:", err);
-      setProfile(fallback);
-      return fallback;
+      const chosen = cachedProfile || fallback;
+      setProfile(chosen);
+      return chosen;
     }
   }, []);
 
@@ -50,13 +64,26 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     let mounted = true;
 
+    // 0. Opened with no internet: use the login saved on this device (skip waiting for the server)
+    const cachedUser = readCache("user");
+    const startedOffline = !navigator.onLine && !!cachedUser;
+
+    if (startedOffline) {
+      setUser(cachedUser);
+      fetchProfile(cachedUser.id, cachedUser).finally(() => {
+        if (mounted) setLoading(false);
+      });
+    }
+
     // 1. Initial Session Hydration from LocalStorage
     supabase.auth.getSession().then(({ data: { session: initialSession } }) => {
       if (!mounted) return;
+      if (startedOffline && !initialSession) return; // keep the saved login
 
       setSession(initialSession);
       const currentUser = initialSession?.user ?? null;
       setUser(currentUser);
+      if (currentUser) saveCache("user", currentUser);
 
       if (currentUser) {
         fetchProfile(currentUser.id, currentUser).finally(() => {
@@ -71,9 +98,17 @@ export function AuthProvider({ children }) {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, currentSession) => {
       if (!mounted) return;
 
+      // No internet and the session could not refresh: stay logged in with the saved login
+      if (!currentSession && _event !== "SIGNED_OUT" && !navigator.onLine && readCache("user")) {
+        return;
+      }
+
+      if (_event === "SIGNED_OUT") clearAllCache();
+
       setSession(currentSession);
       const currentUser = currentSession?.user ?? null;
       setUser(currentUser);
+      if (currentUser) saveCache("user", currentUser);
 
       if (currentUser) {
         fetchProfile(currentUser.id, currentUser).finally(() => {
