@@ -1,13 +1,53 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
 import supabase from "../../../supabase/SupabaseClient";
 import { subscribeToPushNotifications } from "../../../utils/pushNotifications";
 import { offlineDb } from "../../../db/offlineDb";
+import { applyPendingSales } from "../../../offline/stock";
+import { useAuth } from "../../../context/AuthContext";
+import { useBusiness } from "../../../context/BusinessContext";
+
+const isWaiting = (row) => row?.synced === 0 || row?.synced === false;
+
+const TIMEFRAMES = [
+  { key: "daily", label: "Today" },
+  { key: "weekly", label: "Last 7 days" },
+  { key: "monthly", label: "This month" },
+];
+
+function getGreeting() {
+  const hour = new Date().getHours();
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+// Small building blocks used by the page
+function Card({ children, className = "" }) {
+  return <div className={`rounded-xl border bg-white p-4 shadow-sm sm:p-5 ${className}`}>{children}</div>;
+}
+
+function SectionTitle({ title, right }) {
+  return (
+    <div className="mb-3 flex items-center justify-between gap-2">
+      <h3 className="text-base font-bold text-gray-900">{title}</h3>
+      {right}
+    </div>
+  );
+}
 
 export default function Dashboard() {
-  const [loading, setLoading] = useState(true);
+  const navigate = useNavigate();
+  const { user, role } = useAuth();
+  const { business } = useBusiness();
+
+  // Business details and the logged-in user come from the app itself (no extra downloads, works offline)
+  const businessInfo = business;
+  const currentUserId = user?.id || null;
+  const canManage = role === "OWNER" || role === "MANAGER";
+
+  const [dataLoaded, setDataLoaded] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
-  const [businessInfo, setBusinessInfo] = useState(null);
-  const [currentUserId, setCurrentUserId] = useState(null);
   const [timeframe, setTimeframe] = useState("monthly");
   const [pushStatus, setPushStatus] = useState("");
 
@@ -20,70 +60,6 @@ export default function Dashboard() {
   // End-of-Day Summary State
   const [dailySummary, setDailySummary] = useState(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
-
-  // 1. Resolve Business Info ONCE when session is active
-  useEffect(() => {
-    let isMounted = true;
-
-    const initAuthAndBusiness = async () => {
-      try {
-        setLoading(true);
-
-        const {
-          data: { session },
-          error: sessionError,
-        } = await supabase.auth.getSession();
-
-        if (sessionError || !session?.user) {
-          if (isMounted) setLoading(false);
-          return;
-        }
-
-        const user = session.user;
-        if (isMounted) setCurrentUserId(user.id);
-
-        // Step A: Check if user is business owner
-        let { data: biz } = await supabase
-          .from("businesses")
-          .select("*")
-          .eq("owner_id", user.id)
-          .maybeSingle();
-
-        // Step B: Check profile if staff
-        if (!biz) {
-          const { data: profile } = await supabase
-            .from("profiles")
-            .select("business_id")
-            .eq("id", user.id)
-            .maybeSingle();
-
-          if (profile?.business_id) {
-            const { data: staffBiz } = await supabase
-              .from("businesses")
-              .select("*")
-              .eq("id", profile.business_id)
-              .maybeSingle();
-            biz = staffBiz;
-          }
-        }
-
-        if (isMounted && biz) {
-          setBusinessInfo(biz);
-        }
-      } catch (err) {
-        console.error("Dashboard initialization error:", err);
-        if (isMounted) setErrorMessage(err.message);
-      } finally {
-        if (isMounted) setLoading(false);
-      }
-    };
-
-    initAuthAndBusiness();
-
-    return () => {
-      isMounted = false;
-    };
-  }, []);
 
   // Handler for subscribing to push notifications
   const handleEnablePush = useCallback(async () => {
@@ -105,57 +81,192 @@ export default function Dashboard() {
     }
   }, [currentUserId, businessInfo?.id]);
 
-  // 2. Fetch table data safely with relational joins on sale_items
-  const fetchDashboardData = useCallback(async (bizId) => {
+  // 2. Load the numbers. To save data:
+  //    - only this month / last 7 days of sales and expenses are downloaded (all the dashboard shows)
+  //    - only the tables that changed are downloaded again
+  //    When there is no internet, the copy saved on the device is used instead.
+  const fetchDashboardData = useCallback(async (bizId, tables = ["sales", "services", "expenses", "products"]) => {
     if (!bizId) return;
 
+    const wanted = new Set(tables);
+    const online = navigator.onLine;
+
+    // Start of this month or 7 days ago, whichever is earlier
+    const now = new Date();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const sevenDaysAgo = new Date();
+    sevenDaysAgo.setDate(now.getDate() - 7);
+    sevenDaysAgo.setHours(0, 0, 0, 0);
+    const sinceDate = startOfMonth < sevenDaysAgo ? startOfMonth : sevenDaysAgo;
+    const since = sinceDate.toISOString();
+
+    const fromDevice = async (table) =>
+      (await offlineDb[table].toArray()).filter((r) => String(r.business_id) === String(bizId));
+
+    const jobs = [];
+
+    if (wanted.has("sales")) {
+      jobs.push(
+        (async () => {
+          let serverRows = null;
+          if (online) {
+            const res = await supabase
+              .from("sales")
+              .select("*, sale_items(*)")
+              .eq("business_id", bizId)
+              .gte("created_at", since)
+              .order("created_at", { ascending: false });
+            if (res.error) console.error("Sales error:", res.error.message);
+            else serverRows = res.data || [];
+          }
+
+          const device = await fromDevice("sales");
+
+          // Sales made offline that have not uploaded yet
+          const waiting = device
+            .filter(isWaiting)
+            .map((s) => ({ ...s, sale_items: s.sale_items || s.items || [] }));
+
+          const base =
+            serverRows ??
+            device.filter((s) => !isWaiting(s) && new Date(s.created_at) >= sinceDate);
+
+          setSales(
+            [...waiting, ...base].sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+          );
+        })()
+      );
+    }
+
+    if (wanted.has("services")) {
+      jobs.push(
+        (async () => {
+          let rows = null;
+          if (online) {
+            const res = await supabase
+              .from("services")
+              .select("*")
+              .eq("business_id", bizId)
+              .order("created_at", { ascending: false });
+            if (res.error) console.error("Services error:", res.error.message);
+            else rows = res.data || [];
+          }
+
+          const device = await fromDevice("services");
+          const waiting = device.filter(isWaiting);
+          const base = rows ?? device.filter((s) => !isWaiting(s));
+          setServices([...waiting, ...base].filter((s) => s.is_active !== false));
+        })()
+      );
+    }
+
+    if (wanted.has("expenses")) {
+      jobs.push(
+        (async () => {
+          let rows = null;
+          if (online) {
+            const res = await supabase
+              .from("expenses")
+              .select("*")
+              .eq("business_id", bizId)
+              .gte("created_at", since);
+            if (res.error) console.error("Expenses error:", res.error.message);
+            else rows = res.data || [];
+          }
+
+          const device = await fromDevice("expenses");
+          const waiting = device.filter(isWaiting);
+          const base = rows ?? device.filter((e) => !isWaiting(e));
+          setExpenses([...waiting, ...base]);
+        })()
+      );
+    }
+
+    if (wanted.has("products")) {
+      jobs.push(
+        (async () => {
+          let rows = null;
+          if (online) {
+            const res = await supabase
+              .from("products")
+              .select("*")
+              .eq("business_id", bizId)
+              .or("is_active.is.null,is_active.eq.true"); // hide removed (archived) products
+            if (res.error) console.error("Products error:", res.error.message);
+            else rows = res.data || [];
+          }
+
+          const device = await fromDevice("products");
+          const waiting = device.filter(isWaiting);
+          const base = rows ?? device.filter((p) => !isWaiting(p) && p.is_active !== false);
+
+          // Take away stock already sold offline but not uploaded yet
+          setProducts(await applyPendingSales([...waiting, ...base]));
+        })()
+      );
+    }
+
     try {
-      const [salesRes, servicesRes, expensesRes, productsRes] = await Promise.all([
-        supabase
-          .from("sales")
-          .select("*, sale_items(*)")
-          .eq("business_id", bizId)
-          .order("created_at", { ascending: false }),
-        supabase
-          .from("services")
-          .select("*")
-          .eq("business_id", bizId)
-          .order("created_at", { ascending: false }),
-        supabase.from("expenses").select("*").eq("business_id", bizId),
-        supabase.from("products").select("*").eq("business_id", bizId),
-      ]);
-
-      if (salesRes.error) console.error("Sales error:", salesRes.error.message);
-      if (servicesRes.error) console.error("Services error:", servicesRes.error.message);
-      if (expensesRes.error) console.error("Expenses error:", expensesRes.error.message);
-      if (productsRes.error) console.error("Products error:", productsRes.error.message);
-
-      setSales(salesRes.data || []);
-      setServices(servicesRes.data || []);
-      setExpenses(expensesRes.data || []);
-      setProducts(productsRes.data || []);
+      await Promise.all(jobs);
     } catch (err) {
       console.error("Fetch data error:", err);
+      setErrorMessage("Some numbers could not be loaded. Showing what is available.");
+    } finally {
+      setDataLoaded(true);
     }
   }, []);
 
-  // 3. Realtime Listener attached ONLY after businessInfo.id is resolved
+  // 3. Realtime Listener attached ONLY after the business is known.
+  //    Changes are collected for a few seconds and downloaded together, once,
+  //    and never while the app is in the background.
   useEffect(() => {
     const bizId = businessInfo?.id;
     if (!bizId) return;
 
     fetchDashboardData(bizId);
 
+    const changed = new Set();
+    let timer = null;
+
+    const refreshChanged = () => {
+      timer = null;
+      if (document.visibilityState === "hidden" || !navigator.onLine) return; // try again later
+      const tables = [...changed];
+      changed.clear();
+      if (tables.length > 0) fetchDashboardData(bizId, tables);
+    };
+
+    const markChanged = (table) => {
+      changed.add(table);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(refreshChanged, 3000);
+    };
+
+    const onBackToApp = () => {
+      if (document.visibilityState === "visible" && changed.size > 0) refreshChanged();
+    };
+
+    // When the internet returns, or offline work was uploaded, refresh everything once
+    const refreshAll = () => fetchDashboardData(bizId);
+
+    document.addEventListener("visibilitychange", onBackToApp);
+    window.addEventListener("online", refreshAll);
+    window.addEventListener("smartbiz:synced", refreshAll);
+
     const channel = supabase
       .channel(`realtime-dashboard-${bizId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "sales", filter: `business_id=eq.${bizId}` }, () => fetchDashboardData(bizId))
-      .on("postgres_changes", { event: "*", schema: "public", table: "sale_items" }, () => fetchDashboardData(bizId))
-      .on("postgres_changes", { event: "*", schema: "public", table: "services", filter: `business_id=eq.${bizId}` }, () => fetchDashboardData(bizId))
-      .on("postgres_changes", { event: "*", schema: "public", table: "expenses", filter: `business_id=eq.${bizId}` }, () => fetchDashboardData(bizId))
-      .on("postgres_changes", { event: "*", schema: "public", table: "products", filter: `business_id=eq.${bizId}` }, () => fetchDashboardData(bizId))
+      .on("postgres_changes", { event: "*", schema: "public", table: "sales", filter: `business_id=eq.${bizId}` }, () => markChanged("sales"))
+      .on("postgres_changes", { event: "*", schema: "public", table: "sale_items" }, () => markChanged("sales"))
+      .on("postgres_changes", { event: "*", schema: "public", table: "services", filter: `business_id=eq.${bizId}` }, () => markChanged("services"))
+      .on("postgres_changes", { event: "*", schema: "public", table: "expenses", filter: `business_id=eq.${bizId}` }, () => markChanged("expenses"))
+      .on("postgres_changes", { event: "*", schema: "public", table: "products", filter: `business_id=eq.${bizId}` }, () => markChanged("products"))
       .subscribe();
 
     return () => {
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onBackToApp);
+      window.removeEventListener("online", refreshAll);
+      window.removeEventListener("smartbiz:synced", refreshAll);
       supabase.removeChannel(channel);
     };
   }, [businessInfo?.id, fetchDashboardData]);
@@ -271,6 +382,7 @@ export default function Dashboard() {
       }
 
       const todaysSalesFromState = sales.filter((s) => {
+        if (isWaiting(s)) return false; // offline sales are counted separately below
         const d = s.created_at || s.date;
         if (!d) return false;
         return new Date(d).toLocaleDateString() === todayLocalDateStr;
@@ -284,7 +396,8 @@ export default function Dashboard() {
         0;
 
       const fallbackCount = todaysSalesFromState + pendingOfflineCount;
-      const finalCount = Number(rpcCount) > 0 ? Number(rpcCount) : fallbackCount;
+      // Sales made offline are not on the server yet, so they are added to the server count
+      const finalCount = Number(rpcCount) > 0 ? Number(rpcCount) + pendingOfflineCount : fallbackCount;
 
       setDailySummary({
         ...rpcSummary,
@@ -416,242 +529,432 @@ export default function Dashboard() {
 
     const netProfit = grossProductProfit + totalServicesProfitFromCart - totalExpenses;
 
-    return { totalSales, totalProductSales, totalServicesRevenue, totalExpenses, grossProductProfit, netProfit };
+    // Sales in this period that are not fully paid
+    const unpaidSales = filteredSales.filter((s) =>
+      ["OUTSTANDING", "PARTIAL", "UNPAID"].includes(String(s.payment_status || "").toUpperCase())
+    );
+    const unpaidAmount = unpaidSales.reduce(
+      (acc, s) =>
+        acc +
+        Number(
+          s.balance_due ?? Math.max(0, Number(s.total_amount || 0) - Number(s.amount_paid || 0))
+        ),
+      0
+    );
+
+    return {
+      totalSales,
+      totalProductSales,
+      totalServicesRevenue,
+      totalExpenses,
+      grossProductProfit,
+      netProfit,
+      unpaidCount: unpaidSales.length,
+      unpaidAmount,
+    };
   }, [sales, expenses, timeframe, productMap, checkIfService]);
 
-  const lowStockProducts = useMemo(() => {
-    return products.filter(
-      (p) => Number(p.stock_quantity ?? p.quantity ?? 0) <= 5
-    );
+  // Stock levels: a product is "low" at its own reorder level (or 5 if none is set)
+  const { outOfStockProducts, lowStockProducts } = useMemo(() => {
+    const active = products.filter((p) => p.is_active !== false);
+    const qtyOf = (p) => Number(p.stock_quantity ?? p.quantity ?? 0);
+    const limitOf = (p) => (Number(p.reorder_level) > 0 ? Number(p.reorder_level) : 5);
+
+    return {
+      outOfStockProducts: active.filter((p) => qtyOf(p) <= 0),
+      lowStockProducts: active
+        .filter((p) => qtyOf(p) > 0 && qtyOf(p) <= limitOf(p))
+        .sort((a, b) => qtyOf(a) - qtyOf(b)),
+    };
   }, [products]);
+
+  const stockValue = useMemo(
+    () =>
+      products
+        .filter((p) => p.is_active !== false)
+        .reduce(
+          (acc, p) => acc + Number(p.stock_quantity ?? p.quantity ?? 0) * Number(p.cost_price || 0),
+          0
+        ),
+    [products]
+  );
 
   const currencySymbol =
     businessInfo?.currency === "NGN" || !businessInfo?.currency
       ? "₦"
       : businessInfo.currency + " ";
 
-  if (loading) {
+  const money = (value) => `${currencySymbol}${Number(value || 0).toLocaleString()}`;
+  const periodLabel = TIMEFRAMES.find((t) => t.key === timeframe)?.label || "";
+  const businessName = businessInfo?.business_name || businessInfo?.name || "Your business";
+
+  const recentSales = useMemo(() => sales.slice(0, 6), [sales]);
+
+  const productShare =
+    metrics.totalSales > 0 ? Math.round((metrics.totalProductSales / metrics.totalSales) * 100) : 0;
+
+  // Things the owner should look at
+  const attention = [];
+  if (outOfStockProducts.length > 0) {
+    attention.push({
+      tone: "red",
+      text: `${outOfStockProducts.length} ${outOfStockProducts.length === 1 ? "product is" : "products are"} out of stock`,
+      path: "/inventory/products",
+    });
+  }
+  if (lowStockProducts.length > 0) {
+    attention.push({
+      tone: "amber",
+      text: `${lowStockProducts.length} ${lowStockProducts.length === 1 ? "product is" : "products are"} running low`,
+      path: "/inventory/products",
+    });
+  }
+  if (metrics.unpaidCount > 0) {
+    attention.push({
+      tone: "amber",
+      text: `${metrics.unpaidCount} unpaid ${metrics.unpaidCount === 1 ? "sale" : "sales"} (${money(metrics.unpaidAmount)} owed, ${periodLabel.toLowerCase()})`,
+      path: "/sales",
+    });
+  }
+
+  const toneClass = {
+    red: "border-red-200 bg-red-50 text-red-800",
+    amber: "border-amber-200 bg-amber-50 text-amber-800",
+  };
+
+  const quickActions = [
+    { label: "New Sale", icon: "🛒", path: "/sales", primary: true, show: true },
+    { label: "Add Product", icon: "📦", path: "/inventory/add", show: canManage },
+    { label: "Add Barcodes", icon: "📷", path: "/inventory/barcodes", show: canManage },
+    { label: "Add Expense", icon: "🧾", path: "/expenses", show: canManage },
+    { label: "Reports", icon: "📈", path: "/reports", show: canManage },
+  ].filter((a) => a.show);
+
+  if (!businessInfo || !dataLoaded) {
     return (
-      <div className="flex h-64 items-center justify-center">
-        <p className="text-sm font-semibold text-gray-500">Loading live metrics...</p>
+      <div className="mx-auto max-w-7xl space-y-4 p-3 sm:p-6">
+        <div className="h-16 animate-pulse rounded-xl bg-gray-200" />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div className="h-28 animate-pulse rounded-xl bg-gray-200" />
+          <div className="h-28 animate-pulse rounded-xl bg-gray-200" />
+          <div className="h-28 animate-pulse rounded-xl bg-gray-200" />
+        </div>
+        <p className="text-center text-sm text-gray-500">Loading your business numbers...</p>
       </div>
     );
   }
 
   return (
-    <div className="space-y-6 p-4 sm:p-6">
+    <div className="mx-auto max-w-7xl space-y-5 p-3 sm:p-6">
       {errorMessage && (
-        <div className="rounded-lg bg-red-50 p-3 text-xs text-red-600 border border-red-200">
+        <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-600">
           {errorMessage}
         </div>
       )}
 
-      {/* Header & Controls */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border bg-white p-5 shadow-sm">
+      {/* 1. Welcome and period */}
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
         <div>
-          <h2 className="text-lg font-bold text-gray-900">{businessInfo?.name || "Dashboard"}</h2>
-          <p className="text-xs text-gray-500">
-            {businessInfo?.category || "Retail"} • {businessInfo?.address || "Active"}
+          <p className="text-sm text-gray-500">
+            {getGreeting()} · {new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}
           </p>
+          <h2 className="text-2xl font-bold text-gray-900 sm:text-3xl">{businessName}</h2>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
-          <button
-            onClick={handleEnablePush}
-            className="rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 border border-emerald-200 transition"
-          >
-            🔔 {pushStatus === "Active" ? "Notifications On" : pushStatus || "Enable Weekly Push"}
-          </button>
+        <div className="inline-flex self-start rounded-lg border bg-gray-100 p-1 sm:self-auto">
+          {TIMEFRAMES.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setTimeframe(t.key)}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-all ${
+                timeframe === t.key ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-900"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
+      {/* 2. Quick actions */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        {quickActions.map((action) => (
           <button
-            onClick={handleFetchDailySummary}
-            disabled={loadingSummary}
-            className="rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-600 hover:bg-blue-100 border border-blue-200 transition disabled:opacity-50"
+            key={action.path}
+            type="button"
+            onClick={() => navigate(action.path)}
+            className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-semibold transition ${
+              action.primary
+                ? "col-span-2 border-blue-600 bg-blue-600 text-white shadow-sm hover:bg-blue-700 sm:col-span-1"
+                : "bg-white text-gray-800 hover:bg-gray-50"
+            }`}
           >
-            {loadingSummary ? "Calculating..." : "📊 Run EOD Summary"}
+            <span className="text-lg">{action.icon}</span>
+            {action.label}
           </button>
+        ))}
+      </div>
 
-          <div className="inline-flex rounded-lg bg-gray-100 p-1 border">
-            {["daily", "weekly", "monthly"].map((type) => (
+      {/* 3. Needs attention */}
+      <Card>
+        <SectionTitle title="Needs your attention" />
+        {attention.length === 0 ? (
+          <p className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm font-medium text-emerald-800">
+            Everything looks good. Stock is healthy and no sales are unpaid. ✓
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {attention.map((item) => (
               <button
-                key={type}
-                onClick={() => setTimeframe(type)}
-                className={`px-3 py-1.5 text-xs font-semibold capitalize rounded-md transition-all ${
-                  timeframe === type
-                    ? "bg-white text-gray-900 shadow-sm"
-                    : "text-gray-500 hover:text-gray-900"
-                }`}
+                key={item.text}
+                type="button"
+                onClick={() => navigate(item.path)}
+                className={`flex w-full items-center justify-between gap-3 rounded-lg border p-3 text-left text-sm font-medium ${toneClass[item.tone]}`}
               >
-                {type}
+                <span>{item.text}</span>
+                <span className="text-xs font-semibold underline">View</span>
               </button>
             ))}
           </div>
+        )}
+      </Card>
+
+      {/* 4. Today at a glance */}
+      <div className="rounded-xl bg-slate-900 p-4 text-white shadow-md sm:p-5">
+        <div className="mb-4 flex items-center justify-between border-b border-slate-700 pb-3">
+          <h3 className="text-sm font-bold text-blue-300">Today so far</h3>
+          <button
+            type="button"
+            onClick={handleFetchDailySummary}
+            disabled={loadingSummary}
+            className="rounded-md bg-slate-800 px-3 py-1 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          >
+            {loadingSummary ? "Updating..." : "Refresh"}
+          </button>
+        </div>
+
+        {!dailySummary ? (
+          <p className="text-sm text-slate-400">Calculating today&apos;s numbers...</p>
+        ) : (
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <div>
+              <p className="text-xs text-slate-400">Revenue</p>
+              <p className="mt-1 text-xl font-bold">{money(dailySummary.total_revenue)}</p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-400">Profit</p>
+              <p
+                className={`mt-1 text-xl font-bold ${
+                  Number(dailySummary.net_profit || 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                }`}
+              >
+                {money(dailySummary.net_profit)}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-400">Sales made</p>
+              <p className="mt-1 text-xl font-bold text-amber-300">
+                {dailySummary.total_sales_count || 0}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-400">New debts</p>
+              <p className="mt-1 text-xl font-bold text-rose-300">{money(dailySummary.new_debts)}</p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 5. Performance for the chosen period */}
+      <div>
+        <h3 className="mb-3 text-base font-bold text-gray-900">
+          Performance · <span className="text-blue-600">{periodLabel}</span>
+        </h3>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+          <Card>
+            <p className="text-xs font-semibold uppercase text-gray-500">Money in (revenue)</p>
+            <p className="mt-2 text-2xl font-bold text-gray-900 sm:text-3xl">{money(metrics.totalSales)}</p>
+            <div className="mt-3 flex h-2 overflow-hidden rounded-full bg-gray-100">
+              <div className="bg-blue-500" style={{ width: `${productShare}%` }} />
+              <div className="bg-violet-400" style={{ width: `${metrics.totalSales > 0 ? 100 - productShare : 0}%` }} />
+            </div>
+            <p className="mt-2 text-xs text-gray-500">
+              <span className="font-semibold text-blue-600">Products {money(metrics.totalProductSales)}</span>
+              {" · "}
+              <span className="font-semibold text-violet-600">Services {money(metrics.totalServicesRevenue)}</span>
+            </p>
+          </Card>
+
+          <Card>
+            <p className="text-xs font-semibold uppercase text-gray-500">Money out (expenses)</p>
+            <p className="mt-2 text-2xl font-bold text-rose-600 sm:text-3xl">{money(metrics.totalExpenses)}</p>
+            <p className="mt-3 text-xs text-gray-500">Rent, transport, supplies and other costs you recorded.</p>
+          </Card>
+
+          <div
+            className={`rounded-xl border p-4 shadow-sm sm:p-5 ${
+              metrics.netProfit >= 0 ? "border-emerald-200 bg-emerald-50" : "border-red-200 bg-red-50"
+            }`}
+          >
+            <p className="text-xs font-semibold uppercase text-gray-600">What you kept (net profit)</p>
+            <p
+              className={`mt-2 text-2xl font-bold sm:text-3xl ${
+                metrics.netProfit >= 0 ? "text-emerald-700" : "text-red-700"
+              }`}
+            >
+              {money(metrics.netProfit)}
+            </p>
+            <p className="mt-3 text-xs text-gray-600">
+              Profit on products {money(metrics.grossProductProfit)}, plus services, minus expenses.
+            </p>
+          </div>
         </div>
       </div>
 
-      {/* End of Day Summary Display */}
-      {dailySummary && (
-        <div className="rounded-xl bg-slate-900 text-white p-5 shadow-md">
-          <div className="flex items-center justify-between border-b border-slate-700 pb-3 mb-4">
-            <h3 className="font-bold text-sm text-blue-400 flex items-center gap-2">
-              <span>🔔</span> End-of-Day Performance Digest
-            </h3>
-            <span className="text-xs text-slate-400">Generated Today</span>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
-            <div>
-              <p className="text-slate-400">Revenue</p>
-              <p className="text-base font-bold text-white mt-1">
-                {currencySymbol}{Number(dailySummary.total_revenue || 0).toLocaleString()}
-              </p>
+      {/* 6. Recent sales and stock alerts */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <Card>
+          <SectionTitle
+            title="Recent sales"
+            right={
+              <button
+                type="button"
+                onClick={() => navigate("/sales")}
+                className="text-xs font-semibold text-blue-600 hover:underline"
+              >
+                See all
+              </button>
+            }
+          />
+          {recentSales.length === 0 ? (
+            <div className="py-6 text-center">
+              <p className="text-sm text-gray-500">No sales in this period yet.</p>
+              <button
+                type="button"
+                onClick={() => navigate("/sales")}
+                className="mt-3 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+              >
+                Make your first sale
+              </button>
             </div>
-
-            <div>
-              <p className="text-slate-400">Net Profit</p>
-              <p className={`text-base font-bold mt-1 ${Number(dailySummary.net_profit || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                {currencySymbol}{Number(dailySummary.net_profit || 0).toLocaleString()}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-slate-400">Sales Count</p>
-              <p className="text-base font-bold text-amber-300 mt-1">
-                {dailySummary.total_sales_count || 0} {dailySummary.total_sales_count === 1 ? "Sale" : "Sales"}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-slate-400">New Debts</p>
-              <p className="text-base font-bold text-rose-300 mt-1">
-                {currencySymbol}{Number(dailySummary.new_debts || 0).toLocaleString()}
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Realtime Metric Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="rounded-xl border bg-white p-5 shadow-sm flex flex-col justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-2xl">💰</span>
-            <span className="text-xs font-semibold text-gray-500 uppercase">Total Revenue ({timeframe})</span>
-          </div>
-          <p className="mt-4 text-2xl font-bold text-gray-900">
-            {currencySymbol}{metrics.totalSales.toLocaleString()}
-          </p>
-          <span className="text-[10px] text-gray-400 mt-1">
-            Products: {currencySymbol}{metrics.totalProductSales.toLocaleString()} • Services: {currencySymbol}{metrics.totalServicesRevenue.toLocaleString()}
-          </span>
-        </div>
-
-        <div className="rounded-xl border bg-white p-5 shadow-sm flex flex-col justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-2xl">📈</span>
-            <span className="text-xs font-semibold text-gray-500 uppercase">Gross Profit ({timeframe})</span>
-          </div>
-          <p className={`mt-4 text-2xl font-bold ${metrics.grossProductProfit >= 0 ? "text-emerald-600" : "text-red-600"}`}>
-            {currencySymbol}{metrics.grossProductProfit.toLocaleString()}
-          </p>
-          <span className="text-[10px] text-gray-400 mt-1">
-            Product Sales Profit
-          </span>
-        </div>
-
-        <div className="rounded-xl border bg-white p-5 shadow-sm flex flex-col justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-2xl">📉</span>
-            <span className="text-xs font-semibold text-gray-500 uppercase">Expenses ({timeframe})</span>
-          </div>
-          <p className="mt-4 text-2xl font-bold text-rose-600">
-            {currencySymbol}{metrics.totalExpenses.toLocaleString()}
-          </p>
-        </div>
-
-        <div className="rounded-xl border bg-white p-5 shadow-sm flex flex-col justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-2xl">📊</span>
-            <span className="text-xs font-semibold text-gray-500 uppercase">Net Profit ({timeframe})</span>
-          </div>
-          <p className={`mt-4 text-2xl font-bold ${metrics.netProfit >= 0 ? "text-emerald-600" : "text-red-600"}`}>
-            {currencySymbol}{metrics.netProfit.toLocaleString()}
-          </p>
-        </div>
-
-        <div className="rounded-xl border bg-white p-5 shadow-sm flex flex-col justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-2xl">📦</span>
-            <span className="text-xs font-semibold text-gray-500 uppercase">Inventory & Services</span>
-          </div>
-          <p className="mt-4 text-2xl font-bold text-blue-600">
-            {products.length.toLocaleString()} <span className="text-xs font-normal text-gray-500">Products</span>
-          </p>
-          <span className="text-[10px] text-gray-400 mt-1">
-            Active services: {services.length}
-          </span>
-        </div>
-      </div>
-
-      {/* Tables */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="rounded-xl border bg-white p-5 shadow-sm space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-base font-bold text-gray-900">Recent Sales</h3>
-            <span className="text-xs font-semibold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-              Live
-            </span>
-          </div>
-          {sales.length === 0 ? (
-            <p className="text-sm text-gray-500 py-4">No sales recorded yet.</p>
           ) : (
-            <div className="divide-y max-h-72 overflow-y-auto">
-              {sales.slice(0, 6).map((sale) => {
-                const product = productMap.get(sale.product_id);
-                const title = sale.product_name || sale.customer_name || sale.item_name || product?.name || "Sale Record";
+            <div className="divide-y">
+              {recentSales.map((sale) => {
+                const when = sale.created_at || sale.date;
+                const itemCount = (sale.sale_items || sale.items || []).length;
+                const status = String(sale.payment_status || "PAID").toUpperCase();
+                const isUnpaid = ["OUTSTANDING", "PARTIAL", "UNPAID"].includes(status);
 
                 return (
-                  <div key={sale.id} className="py-2.5 flex justify-between items-center text-sm pr-2">
-                    <div>
-                      <p className="font-medium text-gray-900">{title}</p>
-                      <p className="text-xs text-gray-500">
-                        {sale.created_at || sale.date
-                          ? new Date(sale.created_at || sale.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " • " + new Date(sale.created_at || sale.date).toLocaleDateString()
-                          : "Recently added"}
+                  <div key={sale.id} className="flex items-center justify-between gap-3 py-2.5 text-sm">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-gray-900">
+                        {sale.customer_name || "Walk-in customer"}
                       </p>
+                      <p className="text-xs text-gray-500">
+                        {when
+                          ? new Date(when).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) +
+                            " · " + new Date(when).toLocaleDateString()
+                          : "Recently added"}
+                        {itemCount > 0 ? ` · ${itemCount} ${itemCount === 1 ? "item" : "items"}` : ""}
+                      </p>
+                      {isWaiting(sale) && (
+                        <span className="mt-0.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                          Waiting to upload
+                        </span>
+                      )}
                     </div>
-                    <span className="font-bold text-emerald-600">
-                      +{currencySymbol}{Number(sale.total_amount || sale.amount || sale.unit_price || 0).toLocaleString()}
+                    <div className="shrink-0 text-right">
+                      <p className="font-bold text-gray-900">
+                        {money(sale.total_amount || sale.amount || sale.unit_price || 0)}
+                      </p>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          isUnpaid ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-700"
+                        }`}
+                      >
+                        {isUnpaid ? status.charAt(0) + status.slice(1).toLowerCase() : "Paid"}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+
+        <Card>
+          <SectionTitle
+            title="Stock alerts"
+            right={
+              <button
+                type="button"
+                onClick={() => navigate("/inventory/products")}
+                className="text-xs font-semibold text-blue-600 hover:underline"
+              >
+                Open products
+              </button>
+            }
+          />
+          {outOfStockProducts.length === 0 && lowStockProducts.length === 0 ? (
+            <p className="py-6 text-center text-sm text-gray-500">All products are adequately stocked.</p>
+          ) : (
+            <div className="max-h-80 divide-y overflow-y-auto">
+              {[...outOfStockProducts, ...lowStockProducts].slice(0, 12).map((prod) => {
+                const qty = Number(prod.stock_quantity ?? prod.quantity ?? 0);
+                return (
+                  <div key={prod.id} className="flex items-center justify-between gap-3 py-2.5 text-sm">
+                    <span className="truncate font-medium text-gray-900">{prod.name || prod.title}</span>
+                    <span
+                      className={`shrink-0 rounded px-2.5 py-1 text-xs font-bold ${
+                        qty <= 0 ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-800"
+                      }`}
+                    >
+                      {qty <= 0 ? "Out of stock" : `${qty} left`}
                     </span>
                   </div>
                 );
               })}
             </div>
           )}
-        </div>
+        </Card>
+      </div>
 
-        <div className="rounded-xl border bg-white p-5 shadow-sm space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-base font-bold text-gray-900">Low Stock Alert</h3>
-            <span className="text-xs font-semibold text-amber-600 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-              {lowStockProducts.length} Items
-            </span>
-          </div>
-          {lowStockProducts.length === 0 ? (
-            <p className="text-sm text-gray-500 py-4">All products are adequately stocked.</p>
-          ) : (
-            <div className="divide-y max-h-72 overflow-y-auto">
-              {lowStockProducts.map((prod) => (
-                <div key={prod.id} className="py-2.5 flex justify-between items-center text-sm pr-2">
-                  <span className="font-medium text-gray-900">{prod.name || prod.title}</span>
-                  <span className="rounded bg-red-100 px-2.5 py-1 text-xs font-bold text-red-700">
-                    {prod.stock_quantity ?? prod.quantity ?? 0} remaining
-                  </span>
-                </div>
-              ))}
+      {/* 7. Business snapshot and notifications */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <Card>
+          <SectionTitle title="Inventory snapshot" />
+          <div className="grid grid-cols-3 gap-3 text-center">
+            <div>
+              <p className="text-xl font-bold text-gray-900">{products.length.toLocaleString()}</p>
+              <p className="text-xs text-gray-500">Products</p>
             </div>
-          )}
-        </div>
+            <div>
+              <p className="text-xl font-bold text-gray-900">{services.length.toLocaleString()}</p>
+              <p className="text-xs text-gray-500">Services</p>
+            </div>
+            <div>
+              <p className="text-xl font-bold text-gray-900">{money(stockValue)}</p>
+              <p className="text-xs text-gray-500">Stock value (cost)</p>
+            </div>
+          </div>
+        </Card>
+
+        <Card className="flex items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-bold text-gray-900">Weekly report notifications</p>
+            <p className="text-xs text-gray-500">Get your weekly business summary on this device.</p>
+          </div>
+          <button
+            type="button"
+            onClick={handleEnablePush}
+            className="shrink-0 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+          >
+            🔔 {pushStatus === "Active" ? "Notifications on" : pushStatus || "Turn on"}
+          </button>
+        </Card>
       </div>
     </div>
   );

@@ -10,7 +10,148 @@ const isConnectionProblem = (message = '') =>
 
 // Uploads offline sales properly: the sale first, then its items.
 // Safe to run again and again: it never saves the same sale or the same items twice.
+const isWaitingRow = (row) => row.synced === 0 || row.synced === false;
+const byCreated = (a, b) => new Date(a.created_at) - new Date(b.created_at);
+
+// Uploads products that were created offline. Safe to run again and again.
+async function syncProducts() {
+  let uploaded = 0;
+  try {
+    const rows = (await offlineDb.products.toArray())
+      .filter(isWaitingRow)
+      .filter((r) => (r.attempts || 0) < MAX_ATTEMPTS)
+      .sort(byCreated);
+
+    for (const row of rows) {
+      if (!row._payload) {
+        await offlineDb.products.delete(row.id);
+        continue;
+      }
+
+      let realId = null;
+
+      // An earlier try may have reached the server (reply lost on a weak network): look first
+      if (row.sending) {
+        const { data: found } = await supabase
+          .from('products')
+          .select('id')
+          .eq('business_id', row.business_id)
+          .eq('name', row._payload.name)
+          .gte('created_at', new Date(new Date(row.created_at).getTime() - 60000).toISOString())
+          .limit(1);
+        if (found && found.length > 0) realId = found[0].id;
+      }
+
+      if (!realId) {
+        await offlineDb.products.update(row.id, { sending: true });
+
+        const { data, error } = await supabase.rpc('inventory_create_product', {
+          p_payload: row._payload,
+        });
+
+        if (error) {
+          console.error('Supabase sync error on products:', error.message);
+          if (isConnectionProblem(error.message) || error.code === '42501') return uploaded;
+          await offlineDb.products.update(row.id, {
+            sending: false,
+            attempts: (row.attempts || 0) + 1,
+            sync_error: error.message,
+          });
+          continue;
+        }
+
+        realId = data?.id ?? data?.[0]?.id ?? null;
+
+        // If the reply did not include the new product's ID, find it by name
+        if (!realId) {
+          const { data: found } = await supabase
+            .from('products')
+            .select('id')
+            .eq('business_id', row.business_id)
+            .eq('name', row._payload.name)
+            .gte('created_at', new Date(new Date(row.created_at).getTime() - 60000).toISOString())
+            .order('created_at', { ascending: false })
+            .limit(1);
+          if (found && found.length > 0) realId = found[0].id;
+        }
+      }
+
+      // Sales made offline may use this product's temporary ID: point them to the real one
+      if (realId) {
+        const waitingSales = (await offlineDb.sales.toArray()).filter(isWaitingRow);
+        for (const sale of waitingSales) {
+          if ((sale.items || []).some((i) => i.product_id === row.id)) {
+            await offlineDb.sales.update(sale.id, {
+              items: sale.items.map((i) =>
+                i.product_id === row.id ? { ...i, product_id: realId } : i
+              ),
+            });
+          }
+        }
+      }
+
+      await offlineDb.products.delete(row.id);
+      uploaded++;
+    }
+  } catch (err) {
+    console.error('Error syncing products:', err);
+  }
+  return uploaded;
+}
+
+// Uploads services that were created offline. Safe to run again and again.
+async function syncServices() {
+  let uploaded = 0;
+  try {
+    const rows = (await offlineDb.services.toArray())
+      .filter(isWaitingRow)
+      .filter((r) => (r.attempts || 0) < MAX_ATTEMPTS)
+      .sort(byCreated);
+
+    for (const row of rows) {
+      let alreadyThere = false;
+
+      if (row.sending) {
+        const { data: found } = await supabase
+          .from('services')
+          .select('id')
+          .eq('business_id', row.business_id)
+          .eq('name', row.name)
+          .gte('created_at', new Date(new Date(row.created_at).getTime() - 60000).toISOString())
+          .limit(1);
+        alreadyThere = !!(found && found.length > 0);
+      }
+
+      if (!alreadyThere) {
+        await offlineDb.services.update(row.id, { sending: true });
+
+        const { error } = await supabase
+          .from('services')
+          .insert([{ name: row.name, price: row.price, business_id: row.business_id }]);
+
+        if (error) {
+          console.error('Supabase sync error on services:', error.message);
+          if (isConnectionProblem(error.message) || error.code === '42501') return uploaded;
+          await offlineDb.services.update(row.id, {
+            sending: false,
+            attempts: (row.attempts || 0) + 1,
+            sync_error: error.message,
+          });
+          continue;
+        }
+      }
+
+      await offlineDb.services.delete(row.id);
+      uploaded++;
+    }
+  } catch (err) {
+    console.error('Error syncing services:', err);
+  }
+  return uploaded;
+}
+
 async function syncSales() {
+  let uploaded = 0; // how many sales were uploaded in this round
   try {
     const allSales = await offlineDb.sales.toArray();
 
@@ -33,6 +174,15 @@ async function syncSales() {
         sync_error,
         ...saleData
       } = sale;
+
+      // A sale of a product that was created offline waits until that product has uploaded
+      if (
+        (items || []).some(
+          (i) => typeof i.product_id === 'string' && i.product_id.startsWith('offline_')
+        )
+      ) {
+        continue;
+      }
 
       const markFailed = async (message) => {
         console.error('Supabase sync error on sales:', message);
@@ -71,7 +221,7 @@ async function syncSales() {
 
         if (error) {
           const action = await markFailed(error.message);
-          if (action === 'stop') return;
+          if (action === 'stop') return uploaded;
           continue;
         }
 
@@ -106,7 +256,7 @@ async function syncSales() {
 
           if (itemsError) {
             const action = await markFailed(itemsError.message);
-            if (action === 'stop') return;
+            if (action === 'stop') return uploaded;
             continue;
           }
         }
@@ -114,10 +264,17 @@ async function syncSales() {
 
       // 3. Everything uploaded, so remove it from the device
       await offlineDb.sales.delete(id);
+      uploaded++;
     }
   } catch (err) {
     console.error('Error syncing sales:', err);
   }
+  return uploaded;
+}
+
+// Tell the screens (sales list, products) to refresh after sales were uploaded
+function announceUpload(count) {
+  if (count > 0) window.dispatchEvent(new Event('smartbiz:synced'));
 }
 
 export function useNetworkSync() {
@@ -132,7 +289,7 @@ export function useNetworkSync() {
     if (!navigator.onLine || isRunningRef.current) return;
     isRunningRef.current = true;
     try {
-      await syncSales();
+      announceUpload(await syncSales());
     } finally {
       isRunningRef.current = false;
     }
@@ -199,10 +356,11 @@ export function useNetworkSync() {
     };
 
     try {
-      await syncTable('products');
-      await syncTable('services');
+      const productsUploaded = await syncProducts();
+      const servicesUploaded = await syncServices();
       await syncTable('expenses');
-      await syncSales();
+      const salesUploaded = await syncSales();
+      announceUpload(productsUploaded + servicesUploaded + salesUploaded);
     } finally {
       isRunningRef.current = false;
       setIsSyncing(false);
@@ -223,6 +381,11 @@ export function useNetworkSync() {
       if (document.visibilityState === 'visible') retrySales();
     };
 
+    // The "Upload now" button in the banner asks for an upload
+    const handleSyncNow = () => {
+      syncAllOfflineData();
+    };
+
     if (navigator.onLine) {
       syncAllOfflineData();
     }
@@ -230,12 +393,14 @@ export function useNetworkSync() {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     document.addEventListener('visibilitychange', handleVisible);
+    window.addEventListener('smartbiz:sync-now', handleSyncNow);
     const timer = setInterval(retrySales, RETRY_EVERY_MS);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisible);
+      window.removeEventListener('smartbiz:sync-now', handleSyncNow);
       clearInterval(timer);
     };
   }, [syncAllOfflineData, retrySales]);

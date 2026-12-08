@@ -2,7 +2,7 @@
    Part 1: lets the app open with no internet by keeping a copy of the app files on the device.
    Part 2 (bottom of file): push notifications. Supabase (your data) is never cached here. */
 
-const CACHE = "smartbiz-app-v1";
+const CACHE = "smartbiz-app-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -84,6 +84,9 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // leave Supabase etc. alone
   if (url.pathname.startsWith("/_vercel")) return;
+
+  // Never touch the files of the development server (npm run dev), they change all the time
+  if (/^\/(@vite|@react-refresh|@id|@fs|src\/|node_modules\/)/.test(url.pathname)) return;
 
   if (req.mode === "navigate") {
     event.respondWith(handleNavigation(req));

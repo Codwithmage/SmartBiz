@@ -69,6 +69,7 @@ export async function fetchReportData({ businessId, currency = "NGN", reportType
           .from("products")
           .select("*, categories(name)")
           .eq("business_id", businessId)
+          .or("is_active.is.null,is_active.eq.true") // hide removed (archived) products
           .order("name", { ascending: true });
 
         if (error) return { data: [], error };
@@ -99,13 +100,13 @@ export async function fetchReportData({ businessId, currency = "NGN", reportType
         const [salesRes, expenseRes] = await Promise.all([
           supabase
             .from("sales")
-            .select("*")
+            .select("total_amount")
             .eq("business_id", businessId)
             .gte("created_at", `${startDate}T00:00:00.000Z`)
             .lte("created_at", `${endDate}T23:59:59.999Z`),
           supabase
             .from("expenses")
-            .select("*")
+            .select("amount")
             .eq("business_id", businessId)
             .gte("created_at", `${startDate}T00:00:00.000Z`)
             .lte("created_at", `${endDate}T23:59:59.999Z`),

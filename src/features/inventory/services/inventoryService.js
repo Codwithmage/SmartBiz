@@ -62,6 +62,7 @@ export async function getProducts(businessId) {
       )
     `)
     .eq("business_id", businessId)
+    .or("is_active.is.null,is_active.eq.true") // hide removed (archived) products
     .order("created_at", { ascending: false });
 
   return { data, error };

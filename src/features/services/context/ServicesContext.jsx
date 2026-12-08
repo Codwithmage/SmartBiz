@@ -1,6 +1,8 @@
-import { createContext, useContext, useState, useCallback } from "react";
+import { createContext, useContext, useState, useCallback, useRef, useEffect } from "react";
 import supabase from "../../../supabase/SupabaseClient";
 import { offlineDb } from "../../../db/offlineDb";
+import { hasInternet } from "../../../offline/connection";
+import { isNetworkError } from "../../../offline/cache";
 
 const ServicesContext = createContext(null);
 
@@ -15,14 +17,28 @@ async function readLocalServices(businessId) {
 export function ServicesProvider({ children }) {
   const [services, setServices] = useState([]);
   const [loadingServices, setLoadingServices] = useState(false);
+  const lastDownload = useRef({});
+  const lastBusinessId = useRef(null);
 
   // Load active services for a business.
   // Online: get them from Supabase and keep a copy on the device.
   // Offline: show the copy kept on the device (no waiting for the internet).
-  const loadServices = useCallback(async (businessId) => {
+  // options.maxAgeMs -> skip the download if services were downloaded less than this long ago
+  const loadServices = useCallback(async (businessId, options = {}) => {
+    lastBusinessId.current = businessId;
+
     if (!businessId) {
       setServices([]);
       return [];
+    }
+
+    const { maxAgeMs = 0 } = options;
+    if (maxAgeMs > 0 && Date.now() - (lastDownload.current[businessId] || 0) < maxAgeMs) {
+      const recent = await readLocalServices(businessId);
+      if (recent.length > 0) {
+        setServices(recent);
+        return recent;
+      }
     }
 
     try {
@@ -51,8 +67,13 @@ export function ServicesProvider({ children }) {
       await offlineDb.services.bulkDelete(oldKeys);
       await offlineDb.services.bulkPut((data || []).map((s) => ({ ...s, synced: 1 })));
 
-      setServices(data || []);
-      return data || [];
+      lastDownload.current[businessId] = Date.now();
+
+      // Services created offline that have not uploaded yet stay on screen
+      const waiting = existing.filter((s) => s.synced === 0 && s.is_active !== false);
+      const merged = [...waiting, ...(data || [])];
+      setServices(merged);
+      return merged;
     } catch (err) {
       console.error("Failed to load services, using saved copy:", err);
       // Weak or no connection: fall back to the copy on the device
@@ -69,22 +90,61 @@ export function ServicesProvider({ children }) {
     }
   }, []);
 
-  // Add new service
+  // After offline work was uploaded, refresh the list
+  useEffect(() => {
+    const refresh = () => {
+      if (lastBusinessId.current) loadServices(lastBusinessId.current);
+    };
+    window.addEventListener("smartbiz:synced", refresh);
+    return () => window.removeEventListener("smartbiz:synced", refresh);
+  }, [loadServices]);
+
+  // Save a new service on the device (uploaded automatically when the internet is back)
+  const saveServiceOffline = useCallback(
+    async ({ name, price, businessId }, maybeSent = false) => {
+      const local = {
+        id: `offline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        price,
+        business_id: businessId,
+        is_active: true,
+        created_at: new Date().toISOString(),
+        synced: 0,
+        attempts: 0,
+        sending: maybeSent, // true when the server may already have received it
+      };
+      await offlineDb.services.add(local);
+      if (businessId) await loadServices(businessId);
+      return local;
+    },
+    [loadServices]
+  );
+
+  // Add new service (saved on the device when there is no internet)
   const addService = useCallback(async ({ name, price, businessId }) => {
+    if (!(await hasInternet())) {
+      return saveServiceOffline({ name, price, businessId });
+    }
+
     const { data, error } = await supabase
       .from("services")
       .insert([{ name, price, business_id: businessId }])
       .select()
       .single();
 
-    if (error) throw error;
+    if (error) {
+      if (isNetworkError(error)) {
+        return saveServiceOffline({ name, price, businessId }, true);
+      }
+      throw error;
+    }
 
     if (businessId) {
       await loadServices(businessId);
     }
 
     return data;
-  }, [loadServices]);
+  }, [loadServices, saveServiceOffline]);
 
   return (
     <ServicesContext.Provider

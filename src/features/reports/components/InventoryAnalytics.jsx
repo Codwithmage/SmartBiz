@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import supabase from "../../../supabase/SupabaseClient";
 import { useBusiness } from "../../../context/BusinessContext";
+import { saveCache, readCache } from "../../../offline/cache";
+
+const CACHE_MINUTES = 30; // results are reused for 30 minutes to save data
 
 export default function InventoryAnalytics() {
   const { business } = useBusiness();
@@ -8,11 +11,37 @@ export default function InventoryAnalytics() {
   const [bestSellers, setBestSellers] = useState([]);
   const [deadStock, setDeadStock] = useState([]);
   const [totalCapitalTiedUp, setTotalCapitalTiedUp] = useState(0);
+  const [updatedAt, setUpdatedAt] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     if (!business?.id) return;
 
+    const cacheKey = `analytics:${business.id}`;
+
+    const applyResult = (result) => {
+      setBestSellers(result.bestSellers || []);
+      setDeadStock(result.deadStock || []);
+      setTotalCapitalTiedUp(result.totalCapitalTiedUp || 0);
+      setUpdatedAt(result.at || null);
+    };
+
     async function fetchAnalytics() {
+      // Reuse the saved result if it is recent (or if there is no internet)
+      const cached = readCache(cacheKey);
+      const isFresh = cached && Date.now() - cached.at < CACHE_MINUTES * 60 * 1000;
+
+      if (cached && (isFresh || !navigator.onLine)) {
+        applyResult(cached);
+        setLoading(false);
+        return;
+      }
+
+      if (!navigator.onLine) {
+        setLoading(false);
+        return;
+      }
+
       setLoading(true);
 
       try {
@@ -23,38 +52,37 @@ export default function InventoryAnalytics() {
         const { data: products, error: prodError } = await supabase
           .from("products")
           .select("id, name, quantity, cost_price, selling_price")
-          .eq("business_id", business.id);
+          .eq("business_id", business.id)
+          .or("is_active.is.null,is_active.eq.true"); // hide removed (archived) products
 
         if (prodError) throw prodError;
 
         if (!products || products.length === 0) {
-          setBestSellers([]);
-          setDeadStock([]);
-          setTotalCapitalTiedUp(0);
+          const empty = { bestSellers: [], deadStock: [], totalCapitalTiedUp: 0, at: Date.now() };
+          saveCache(cacheKey, empty);
+          applyResult(empty);
           setLoading(false);
           return;
         }
 
-        // Create a quick lookup map for product prices/costs
-        const productMap = new Map();
-        products.forEach((p) => productMap.set(p.id, p));
-
-        const productIds = products.map((p) => p.id);
-
-        // 2. Fetch Recent Sales Items (removed cost_price column query)
-        const { data: salesItems, error: salesError } = await supabase
-          .from("sale_items")
-          .select("product_id, quantity, unit_price, created_at")
-          .in("product_id", productIds)
+        // 2. Fetch the items sold in the last 60 days with ONE small request
+        //    (no long list of product IDs in the address)
+        const { data: salesRows, error: salesError } = await supabase
+          .from("sales")
+          .select("sale_items(product_id, quantity, unit_price)")
+          .eq("business_id", business.id)
           .gte("created_at", sixtyDaysAgo.toISOString());
 
         if (salesError) throw salesError;
 
-        // 3. Map Sales Activity per Product
+        const salesItems = (salesRows || []).flatMap((sale) => sale.sale_items || []);
+
+        // 3. Sales activity per product
         const salesStats = {};
-        salesItems?.forEach((item) => {
+        salesItems.forEach((item) => {
           const pid = item.product_id;
-          const matchedProduct = productMap.get(pid);
+          if (!pid) return;
+          const product = products.find((p) => p.id === pid);
 
           if (!salesStats[pid]) {
             salesStats[pid] = { totalSold: 0, revenue: 0, profit: 0 };
@@ -62,15 +90,14 @@ export default function InventoryAnalytics() {
 
           const qty = Number(item.quantity || 0);
           const price = Number(item.unit_price || 0);
-          // Fall back to product cost price if not stored on sale item
-          const cost = Number(matchedProduct?.cost_price || 0);
+          const cost = Number(product?.cost_price || 0);
 
           salesStats[pid].totalSold += qty;
           salesStats[pid].revenue += qty * price;
           salesStats[pid].profit += qty * (price - cost);
         });
 
-        // 4. Calculate Best Sellers (Top units sold in last 60 days)
+        // 4. Best sellers (top units sold in the last 60 days)
         const bestSellerList = products
           .map((prod) => {
             const cost = Number(prod.cost_price || 0);
@@ -88,7 +115,7 @@ export default function InventoryAnalytics() {
           .sort((a, b) => b.unitsSold - a.unitsSold)
           .slice(0, 5);
 
-        // 5. Calculate Dead Stock (In stock, 0 sales in last 60 days)
+        // 5. Dead stock (in stock, no sales in the last 60 days)
         let totalTiedCapital = 0;
         const deadStockList = products
           .filter((prod) => {
@@ -103,9 +130,14 @@ export default function InventoryAnalytics() {
           })
           .sort((a, b) => b.tiedCapital - a.tiedCapital);
 
-        setBestSellers(bestSellerList);
-        setDeadStock(deadStockList);
-        setTotalCapitalTiedUp(totalTiedCapital);
+        const result = {
+          bestSellers: bestSellerList,
+          deadStock: deadStockList,
+          totalCapitalTiedUp: totalTiedCapital,
+          at: Date.now(),
+        };
+        saveCache(cacheKey, result);
+        applyResult(result);
       } catch (err) {
         console.error("Failed to load inventory analytics:", err);
       } finally {
@@ -114,12 +146,33 @@ export default function InventoryAnalytics() {
     }
 
     fetchAnalytics();
-  }, [business?.id]);
+  }, [business?.id, refreshKey]);
+
+  // "Refresh" forgets the saved result and downloads fresh numbers
+  const handleRefresh = () => {
+    if (business?.id) saveCache(`analytics:${business.id}`, null);
+    setRefreshKey((key) => key + 1);
+  };
 
   if (loading) return <div className="p-4 text-gray-500">Calculating inventory metrics...</div>;
 
   return (
     <div className="space-y-8">
+      <div className="flex items-center justify-end gap-3 text-xs text-gray-500">
+        {updatedAt && (
+          <span>
+            Updated {new Date(updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={handleRefresh}
+          className="font-semibold text-blue-600 hover:underline"
+        >
+          Refresh
+        </button>
+      </div>
+
       {/* Capital Summary Banner */}
       <div className="rounded-xl bg-amber-50 border border-amber-200 p-5 flex items-center justify-between">
         <div>

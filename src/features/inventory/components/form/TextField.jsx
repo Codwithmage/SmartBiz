@@ -6,6 +6,7 @@ function TextField({
   label,
   value,
   onChange,
+  onKeyDown,
   placeholder = "",
   error = "",
   required = false,
@@ -24,6 +25,7 @@ function TextField({
         type="text"
         value={value}
         onChange={onChange}
+        onKeyDown={onKeyDown}
         placeholder={placeholder}
         disabled={disabled}
         autoComplete="off"

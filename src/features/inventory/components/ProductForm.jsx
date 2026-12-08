@@ -7,6 +7,7 @@ import TextAreaField from "./form/TextAreaField";
 import CategorySelect from "./form/CategorySelect";
 import UnitSelect from "./form/UnitSelect";
 import SubmitButton from "./form/SubmitButton";
+import BarcodeCameraScanner from "../../../components/scanner/BarcodeCameraScanner";
 
 import { validateProduct } from "../validators/productValidator";
 import productInitialValues from "../utils/productInitialValues";
@@ -20,6 +21,7 @@ function ProductForm({
 }) {
   const [values, setValues] = useState(initialValues);
   const [errors, setErrors] = useState({});
+  const [cameraOpen, setCameraOpen] = useState(false);
 
   useEffect(() => {
     setValues(initialValues);
@@ -187,10 +189,30 @@ function ProductForm({
           label="Barcode"
           value={values.barcode}
           onChange={handleChange}
-          placeholder="Optional barcode"
+          onKeyDown={(e) => {
+            // A scanner presses Enter after the barcode: do not save the form because of it
+            if (e.key === "Enter") e.preventDefault();
+          }}
+          placeholder="Click here, then scan the product (optional)"
           error={errors.barcode}
         />
+
+        <button
+          type="button"
+          onClick={() => setCameraOpen(true)}
+          className="rounded-lg border-2 border-dashed border-blue-300 bg-blue-50 px-4 py-3 text-sm font-semibold text-blue-700 hover:bg-blue-100"
+        >
+          📷 Scan barcode with camera
+        </button>
       </FormSection>
+
+      {cameraOpen && (
+        <BarcodeCameraScanner
+          title="Scan the product barcode"
+          onScan={(code) => handleChange({ target: { name: "barcode", value: code } })}
+          onClose={() => setCameraOpen(false)}
+        />
+      )}
 
       <div className="pt-4">
         <SubmitButton loading={loading} loadingText="Saving Product...">

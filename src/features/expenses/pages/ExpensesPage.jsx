@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from "react";
 import supabase from "../../../supabase/SupabaseClient";
 import { useBusiness } from "../../../context/BusinessContext";
 import { offlineDb } from "../../../db/offlineDb";
+import { readCache } from "../../../offline/cache";
 
 // Date Helpers
 const isToday = (dateString) => {
@@ -55,6 +56,8 @@ export default function ExpensesPage() {
   const [expenses, setExpenses] = useState([]);
   const [categories, setCategories] = useState([]);
   const [currencySymbol, setCurrencySymbol] = useState("₦");
+  // To save data, only the last 120 days of expenses are downloaded unless "Load all" is pressed
+  const [showAllExpenses, setShowAllExpenses] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState("");
   const [userRole, setUserRole] = useState("");
@@ -111,6 +114,14 @@ export default function ExpensesPage() {
   const getBusinessInfo = useCallback(async () => {
     try {
       if (!navigator.onLine) return business || null;
+
+      // Already known from login: no need to ask the internet again (saves data)
+      const savedUser = readCache("user");
+      const savedProfile = savedUser ? readCache(`profile:${savedUser.id}`) : null;
+      if (business?.id && savedProfile?.role) {
+        setUserRole(savedProfile.role.toString().toLowerCase());
+        return business;
+      }
 
       const { data: { user }, error: userError } = await supabase.auth.getUser();
       if (userError || !user) return business || null;
@@ -176,6 +187,13 @@ export default function ExpensesPage() {
         .select("*")
         .order("date", { ascending: false });
 
+      if (!showAllExpenses) {
+        const since = new Date(Date.now() - 120 * 24 * 60 * 60 * 1000)
+          .toISOString()
+          .split("T")[0];
+        expensesQuery = expensesQuery.gte("date", since);
+      }
+
       let categoriesQuery = supabase
         .from("expense_categories")
         .select("*")
@@ -210,7 +228,7 @@ export default function ExpensesPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [getBusinessInfo]);
+  }, [getBusinessInfo, showAllExpenses]);
 
   useEffect(() => {
     fetchAllData();
@@ -570,6 +588,15 @@ export default function ExpensesPage() {
               <p className="mt-1 text-xl sm:text-2xl font-bold text-gray-900">
                 {currencySymbol}{overviewStats.totalExpenses.toLocaleString()}
               </p>
+              {!showAllExpenses && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllExpenses(true)}
+                  className="mt-1 text-xs font-semibold text-blue-600 hover:underline"
+                >
+                  Last 120 days · Load all
+                </button>
+              )}
             </div>
             <div className="rounded-xl border bg-white p-4 shadow-sm">
               <p className="text-xs font-semibold text-gray-500 uppercase">This Month</p>

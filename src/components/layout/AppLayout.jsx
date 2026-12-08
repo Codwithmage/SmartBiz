@@ -1,16 +1,15 @@
 import { useState } from "react";
 import { Outlet, useNavigate } from "react-router-dom";
 
-import { useAuth } from "../../context/AuthContext";
 import { useBusiness } from "../../context/BusinessContext";
 import { logoutUser } from "../../features/auth/services/authService";
 
 import Sidebar from "./Sidebar";
+import OfflineBanner from "./OfflineBanner";
 
 function AppLayout() {
   const navigate = useNavigate();
-  const { user } = useAuth();
-  const { clearBusiness } = useBusiness();
+  const { business, clearBusiness } = useBusiness();
   const [menuOpen, setMenuOpen] = useState(false);
 
   const handleLogout = async () => {
@@ -45,7 +44,7 @@ function AppLayout() {
 
         <div className="flex items-center gap-4">
           <span className="hidden text-gray-600 sm:block text-sm">
-            {user?.email}
+            {business?.business_name || business?.name}
           </span>
 
           <button
@@ -56,6 +55,9 @@ function AppLayout() {
           </button>
         </div>
       </header>
+
+      {/* Shows when offline or when work is waiting to upload */}
+      <OfflineBanner />
 
       {/* Body Wrapper */}
       <div className="flex flex-1 w-full min-w-0">

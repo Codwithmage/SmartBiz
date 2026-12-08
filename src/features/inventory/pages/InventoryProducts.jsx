@@ -138,12 +138,20 @@ function InventoryProducts() {
           <p className="text-xs sm:text-sm text-gray-500">Manage, edit, and restock your inventory.</p>
         </div>
 
-        <button
-          onClick={() => navigate("/inventory/add")}
-          className="rounded-lg bg-blue-600 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-blue-700 transition"
-        >
-          + Add Product
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => navigate("/inventory/barcodes")}
+            className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs sm:text-sm font-semibold text-blue-700 hover:bg-blue-100 transition"
+          >
+            📷 Add Barcodes
+          </button>
+          <button
+            onClick={() => navigate("/inventory/add")}
+            className="rounded-lg bg-blue-600 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-blue-700 transition"
+          >
+            + Add Product
+          </button>
+        </div>
       </div>
 
       {/* Empty State vs Products Table */}

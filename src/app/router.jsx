@@ -16,6 +16,7 @@ import InventoryOverview from "../features/inventory/pages/InventoryOverview";
 import InventoryProducts from "../features/inventory/pages/InventoryProducts";
 import ServicesPage from "../features/inventory/pages/ServicesPage";
 import AddProduct from "../features/inventory/pages/AddProduct";
+import AddBarcodesPage from "../features/inventory/pages/AddBarcodesPage";
 import CategoriesPage from "../features/categories/pages/CategoriesPage";
 import AddCategoryPage from "../features/categories/pages/AddCategoryPage";
 
@@ -108,6 +109,14 @@ const router = createBrowserRouter([
         element: (
           <ProtectedRoute allowedRoles={["OWNER", "MANAGER", "CASHIER"]} fallbackPath="/sales">
             <AddProduct />
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: "/inventory/barcodes",
+        element: (
+          <ProtectedRoute allowedRoles={["OWNER", "MANAGER"]} fallbackPath="/sales">
+            <AddBarcodesPage />
           </ProtectedRoute>
         ),
       },

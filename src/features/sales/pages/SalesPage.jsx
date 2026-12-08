@@ -4,6 +4,9 @@ import { useInventory } from "../../inventory/context/InventoryContext";
 import { useServices } from "../../services/context/ServicesContext";
 import { useBusiness } from "../../../context/BusinessContext";
 import { formatCurrency } from "../../../utils/currencyUtils";
+import { useBarcodeScanner, playBeep } from "../../../hooks/useBarcodeScanner";
+import BarcodeCameraScanner from "../../../components/scanner/BarcodeCameraScanner";
+import { normalizeBarcode } from "../../../utils/barcode";
 
 // Local timezone helper to accurately match "Today"
 const isToday = (dateString) => {
@@ -47,8 +50,9 @@ function SalesPage() {
   useEffect(() => {
     if (businessId) {
       loadSales(businessId);
-      loadProducts(businessId);
-      if (loadServices) loadServices(businessId);
+      // Products and services are only downloaded again if they are older than 5 minutes
+      loadProducts(businessId, { maxAgeMs: 5 * 60 * 1000 });
+      if (loadServices) loadServices(businessId, { maxAgeMs: 5 * 60 * 1000 });
     }
   }, [businessId, loadSales, loadProducts, loadServices]);
 
@@ -265,9 +269,11 @@ function SalesPage() {
     }
 
     if (businessId) {
-      const refreshes = [loadSales(businessId), loadProducts(businessId)];
-      if (loadServices) refreshes.push(loadServices(businessId));
-      await Promise.all(refreshes);
+      // Stock is already updated on the device, so only the sales list needs a small refresh
+      await Promise.all([
+        loadSales(businessId),
+        loadProducts(businessId, { localOnly: true }),
+      ]);
     }
 
     setIsSubmitting(false);
@@ -296,8 +302,72 @@ function SalesPage() {
     });
   }, [sales, historySearch, paymentStatusFilter]);
 
+  // ---- Barcode scanner: scanning a product adds it to the cart ----
+  const [scanMessage, setScanMessage] = useState(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+
+  useEffect(() => {
+    if (!scanMessage) return;
+    const timer = setTimeout(() => setScanMessage(null), 2500);
+    return () => clearTimeout(timer);
+  }, [scanMessage]);
+
+  const handleScan = (code) => {
+    const scanned = normalizeBarcode(code);
+    const product = (products || []).find(
+      (p) => p.barcode && normalizeBarcode(p.barcode) === scanned
+    );
+
+    if (!product) {
+      playBeep(false);
+      setScanMessage({ type: "error", text: `No product found for barcode ${code}` });
+      return;
+    }
+
+    const availableStock = Number(product.quantity ?? product.initial_quantity ?? Infinity);
+    const inCart = cart.find((c) => c.id === product.id && c.item_type === "PRODUCT");
+
+    if (availableStock <= 0 || (inCart && inCart.quantity >= availableStock)) {
+      playBeep(false);
+      setScanMessage({ type: "error", text: `${product.name}: no more stock available` });
+      return;
+    }
+
+    handleAddToCart({
+      id: product.id,
+      name: product.name,
+      selling_price: Number(product.selling_price || 0),
+      type: "PRODUCT",
+      availableStock,
+    });
+    setActiveTab("NEW_SALE");
+    playBeep(true);
+    setScanMessage({ type: "success", text: `Added: ${product.name}` });
+  };
+
+  useBarcodeScanner(handleScan);
+
   return (
     <div className="space-y-6 px-2 sm:px-0 max-w-7xl mx-auto">
+      {cameraOpen && (
+        <BarcodeCameraScanner
+          keepOpen
+          title="Scan items with the camera"
+          onScan={handleScan}
+          onClose={() => setCameraOpen(false)}
+        />
+      )}
+
+      {scanMessage && (
+        <div
+          className={`no-print fixed left-1/2 top-4 z-[70] -translate-x-1/2 rounded-lg px-5 py-3 text-sm font-semibold text-white shadow-lg ${
+            scanMessage.type === "success" ? "bg-green-600" : "bg-red-600"
+          }`}
+        >
+          {scanMessage.text}
+        </div>
+      )}
+
       <style>{`
         @media print {
           body * { visibility: hidden; }
@@ -541,6 +611,14 @@ function SalesPage() {
                 ))}
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setCameraOpen(true)}
+              className="w-full rounded-lg border-2 border-dashed border-blue-300 bg-blue-50 px-4 py-3 text-sm font-semibold text-blue-700 hover:bg-blue-100"
+            >
+              📷 Scan barcode with camera
+            </button>
 
             <div className="relative">
               <input

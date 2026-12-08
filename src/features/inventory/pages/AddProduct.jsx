@@ -7,6 +7,7 @@ import { useInventory } from "../context/InventoryContext";
 import { useNotification } from "../../notifications/context/NotificationContext";
 import { useBusiness } from "../../../context/BusinessContext";
 import { useAuth } from "../../../context/AuthContext";
+import { normalizeBarcode } from "../../../utils/barcode";
 
 function AddProduct() {
   const navigate = useNavigate();
@@ -16,6 +17,7 @@ function AddProduct() {
     loadCategories,
     createProduct,
     creatingProduct,
+    loadProducts,
   } = useInventory();
 
   const { business } = useBusiness();
@@ -56,7 +58,36 @@ function AddProduct() {
       status: "ACTIVE",
     };
 
-    const { error } = await createProduct(payload);
+    // A product name and a barcode can each belong to only one product
+    const existingProducts = await loadProducts(businessId, { maxAgeMs: 5 * 60 * 1000 });
+    const sameName = (existingProducts || []).find(
+      (p) => p.name && p.name.trim().toLowerCase() === payload.name.toLowerCase()
+    );
+
+    if (sameName) {
+      showNotification({
+        type: "error",
+        message: `A product named "${sameName.name}" already exists. Use a different name.`,
+      });
+      return;
+    }
+
+    if (payload.barcode) {
+      const used = (existingProducts || []).find(
+        (p) =>
+          p.barcode && normalizeBarcode(p.barcode) === normalizeBarcode(payload.barcode)
+      );
+
+      if (used) {
+        showNotification({
+          type: "error",
+          message: `This barcode is already used by "${used.name}".`,
+        });
+        return;
+      }
+    }
+
+    const { data: created, error } = await createProduct(payload);
 
     if (error) {
       showNotification({
@@ -68,7 +99,10 @@ function AddProduct() {
 
     showNotification({
       type: "success",
-      message: "Product created successfully.",
+      message:
+        created?.synced === 0
+          ? "Saved on this device. It will upload when the internet is back."
+          : "Product created successfully.",
     });
 
     navigate("/inventory");
