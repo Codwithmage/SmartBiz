@@ -20,11 +20,61 @@ const isToday = (dateString) => {
   );
 };
 
+// ---- Sales history filters ----
+const LOADED_DAYS = 90; // the sales list keeps the last 90 days on the device
+const PERIODS = [
+  { key: "ALL", label: "All" },
+  { key: "TODAY", label: "Today" },
+  { key: "WEEK", label: "This week" },
+  { key: "MONTH", label: "This month" },
+  { key: "CUSTOM", label: "Custom range" },
+];
+const METHODS = [
+  { key: "ALL", label: "All methods" },
+  { key: "CASH", label: "Cash" },
+  { key: "CARD", label: "Card / POS" },
+  { key: "TRANSFER", label: "Transfer" },
+];
+const UNPAID_STATUSES = ["OUTSTANDING", "PARTIAL", "UNPAID"];
+
+const normalizeMethod = (method) => {
+  const value = String(method || "CASH").toUpperCase();
+  return value === "POS" ? "CARD" : value;
+};
+
+// Start and end of the chosen period (the week starts on Monday)
+function getPeriodRange(period, customFrom, customTo) {
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  if (period === "TODAY") return { from: startOfToday, to: null };
+
+  if (period === "WEEK") {
+    const day = startOfToday.getDay(); // 0 = Sunday
+    const monday = new Date(startOfToday);
+    monday.setDate(monday.getDate() - (day === 0 ? 6 : day - 1));
+    return { from: monday, to: null };
+  }
+
+  if (period === "MONTH") {
+    return { from: new Date(now.getFullYear(), now.getMonth(), 1), to: null };
+  }
+
+  if (period === "CUSTOM") {
+    return {
+      from: customFrom ? new Date(`${customFrom}T00:00:00`) : null,
+      to: customTo ? new Date(`${customTo}T23:59:59.999`) : null,
+    };
+  }
+
+  return { from: null, to: null };
+}
+
 function SalesPage() {
   const { business } = useBusiness();
   const currency = business?.currency || "NGN";
 
-  const { sales, loadingSales, loadSales, addSale, updatePaymentStatus } = useSales();
+  const { sales, loadingSales, loadSales, fetchOlderSales, addSale, updatePaymentStatus } = useSales();
   const { products, loadProducts } = useInventory();
   const { services, loadServices } = useServices();
 
@@ -34,6 +84,13 @@ function SalesPage() {
   const [selectedSale, setSelectedSale] = useState(null);
   const [historySearch, setHistorySearch] = useState("");
   const [paymentStatusFilter, setPaymentStatusFilter] = useState("ALL");
+  const [periodFilter, setPeriodFilter] = useState("ALL");
+  const [methodFilter, setMethodFilter] = useState("ALL");
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+  const [olderSales, setOlderSales] = useState([]);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderMessage, setOlderMessage] = useState("");
 
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
@@ -289,18 +346,140 @@ function SalesPage() {
     }
   };
 
-  const filteredSalesHistory = useMemo(() => {
-    return (sales || []).filter((sale) => {
-      const matchesSearch =
-        sale.receipt_number?.toLowerCase().includes(historySearch.toLowerCase()) ||
-        sale.customer_name?.toLowerCase().includes(historySearch.toLowerCase()) ||
-        sale.customer_phone?.toLowerCase().includes(historySearch.toLowerCase());
-      const matchesStatus =
-        paymentStatusFilter === "ALL" || sale.payment_status === paymentStatusFilter;
+  // Recent sales (saved on the device) plus any older sales loaded for a custom range
+  const allSales = useMemo(() => {
+    if (olderSales.length === 0) return sales || [];
+    const ids = new Set((sales || []).map((s) => s.id));
+    return [...(sales || []), ...olderSales.filter((s) => !ids.has(s.id))];
+  }, [sales, olderSales]);
 
-      return matchesSearch && matchesStatus;
+  const periodRange = useMemo(
+    () => getPeriodRange(periodFilter, customFrom, customTo),
+    [periodFilter, customFrom, customTo]
+  );
+
+  const loadedSinceMs = Date.now() - LOADED_DAYS * 24 * 60 * 60 * 1000;
+  const needsOlderSales =
+    periodFilter === "CUSTOM" && !!periodRange.from && periodRange.from.getTime() < loadedSinceMs;
+
+  const filteredSalesHistory = useMemo(() => {
+    const query = historySearch.toLowerCase();
+
+    return allSales
+      .filter((sale) => {
+        const matchesSearch =
+          !query ||
+          sale.receipt_number?.toLowerCase().includes(query) ||
+          sale.customer_name?.toLowerCase().includes(query) ||
+          sale.customer_phone?.toLowerCase().includes(query);
+        const matchesStatus =
+          paymentStatusFilter === "ALL" || sale.payment_status === paymentStatusFilter;
+        const matchesMethod =
+          methodFilter === "ALL" || normalizeMethod(sale.payment_method) === methodFilter;
+
+        let matchesPeriod = true;
+        if (periodRange.from || periodRange.to) {
+          const when = new Date(sale.created_at);
+          if (periodRange.from && when < periodRange.from) matchesPeriod = false;
+          if (periodRange.to && when > periodRange.to) matchesPeriod = false;
+        }
+
+        return matchesSearch && matchesStatus && matchesMethod && matchesPeriod;
+      })
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  }, [allSales, historySearch, paymentStatusFilter, methodFilter, periodRange]);
+
+  // Totals for exactly what is shown in the table
+  const historySummary = useMemo(() => {
+    const byMethod = { CASH: 0, CARD: 0, TRANSFER: 0 };
+    let total = 0;
+    let unpaid = 0;
+
+    filteredSalesHistory.forEach((sale) => {
+      const amount = Number(sale.total_amount || 0);
+      total += amount;
+      const method = normalizeMethod(sale.payment_method);
+      byMethod[method] = (byMethod[method] || 0) + amount;
+
+      if (UNPAID_STATUSES.includes(String(sale.payment_status || "").toUpperCase())) {
+        unpaid += Number(
+          sale.balance_due ?? Math.max(0, amount - Number(sale.amount_paid || 0))
+        );
+      }
     });
-  }, [sales, historySearch, paymentStatusFilter]);
+
+    return { count: filteredSalesHistory.length, total, byMethod, unpaid };
+  }, [filteredSalesHistory]);
+
+  const hasActiveFilters =
+    historySearch !== "" ||
+    paymentStatusFilter !== "ALL" ||
+    periodFilter !== "ALL" ||
+    methodFilter !== "ALL";
+
+  const clearFilters = () => {
+    setHistorySearch("");
+    setPaymentStatusFilter("ALL");
+    setPeriodFilter("ALL");
+    setMethodFilter("ALL");
+    setCustomFrom("");
+    setCustomTo("");
+    setOlderMessage("");
+  };
+
+  // Download older sales for a custom range that starts before the last 90 days
+  const handleLoadOlderSales = async () => {
+    if (!businessId || !periodRange.from) return;
+
+    setLoadingOlder(true);
+    setOlderMessage("");
+
+    const { data, error } = await fetchOlderSales(
+      businessId,
+      periodRange.from.toISOString(),
+      new Date(loadedSinceMs + 24 * 60 * 60 * 1000).toISOString() // a day of overlap
+    );
+
+    setLoadingOlder(false);
+
+    if (error) {
+      setOlderMessage("Older sales could not be loaded. Check your internet and try again.");
+      return;
+    }
+
+    setOlderSales(data);
+    setOlderMessage(
+      data.length === 0 ? "No older sales were found for this range." : `Loaded ${data.length} older sales.`
+    );
+  };
+
+  // Download exactly what is shown as a spreadsheet file
+  const handleDownloadCsv = () => {
+    const header = ["Sale #", "Date", "Customer", "Phone", "Items", "Amount", "Payment method", "Status"];
+    const rows = filteredSalesHistory.map((sale) => [
+      sale.receipt_number || sale.id,
+      new Date(sale.created_at).toLocaleString(),
+      sale.customer_name || "Walk-in Customer",
+      sale.customer_phone || "",
+      (sale.sale_items || sale.items || []).length,
+      Number(sale.total_amount || 0),
+      METHODS.find((m) => m.key === normalizeMethod(sale.payment_method))?.label ||
+        sale.payment_method ||
+        "Cash",
+      sale.payment_status || "PAID",
+    ]);
+
+    const escapeCell = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+    const csv = [header, ...rows].map((row) => row.map(escapeCell).join(",")).join("\n");
+
+    const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `sales-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
 
   // ---- Barcode scanner: scanning a product adds it to the cart ----
   const [scanMessage, setScanMessage] = useState(null);
@@ -476,26 +655,152 @@ function SalesPage() {
           </div>
 
           <div className="rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-4 no-print">
-            <div className="flex flex-col sm:flex-row gap-3 sm:items-center sm:justify-between">
-              <h2 className="text-base sm:text-lg font-bold text-gray-900">Sales History</h2>
-              <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
-                <input
-                  type="text"
-                  placeholder="Search receipt #, customer, phone..."
-                  value={historySearch}
-                  onChange={(e) => setHistorySearch(e.target.value)}
-                  className="w-full sm:w-auto rounded-md border px-3 py-1.5 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-                <select
-                  value={paymentStatusFilter}
-                  onChange={(e) => setPaymentStatusFilter(e.target.value)}
-                  className="w-full sm:w-auto rounded-md border px-3 py-1.5 text-base sm:text-sm focus:outline-none"
-                >
-                  <option value="ALL">All Statuses</option>
-                  <option value="PAID">Paid</option>
-                  <option value="OUTSTANDING">Outstanding</option>
-                </select>
+            <div className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base sm:text-lg font-bold text-gray-900">Sales History</h2>
+                <div className="flex items-center gap-2">
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={clearFilters}
+                      className="text-xs font-semibold text-blue-600 hover:underline"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleDownloadCsv}
+                    disabled={filteredSalesHistory.length === 0}
+                    className="rounded-md border px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-40"
+                  >
+                    Download CSV
+                  </button>
+                </div>
               </div>
+
+              {/* Period */}
+              <div className="flex flex-wrap gap-2">
+                {PERIODS.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setPeriodFilter(item.key)}
+                    className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                      periodFilter === item.key
+                        ? "border-blue-600 bg-blue-600 text-white"
+                        : "bg-white text-gray-700 hover:bg-gray-50"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {periodFilter === "CUSTOM" && (
+                <div className="flex flex-wrap items-end gap-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold uppercase text-gray-500">From</label>
+                    <input
+                      type="date"
+                      value={customFrom}
+                      max={new Date().toISOString().slice(0, 10)}
+                      onChange={(e) => setCustomFrom(e.target.value)}
+                      className="rounded-md border px-3 py-1.5 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold uppercase text-gray-500">To</label>
+                    <input
+                      type="date"
+                      value={customTo}
+                      max={new Date().toISOString().slice(0, 10)}
+                      onChange={(e) => setCustomTo(e.target.value)}
+                      className="rounded-md border px-3 py-1.5 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {needsOlderSales && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                  <p>
+                    Part of this range is older than the last {LOADED_DAYS} days kept on this device.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleLoadOlderSales}
+                    disabled={loadingOlder || !navigator.onLine}
+                    className="mt-2 rounded-md bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {loadingOlder ? "Loading..." : "Load older sales"}
+                  </button>
+                  {!navigator.onLine && <span className="ml-2">Needs internet.</span>}
+                  {olderMessage && <p className="mt-2 font-medium">{olderMessage}</p>}
+                </div>
+              )}
+
+              {/* Payment method, status and search */}
+              <div className="flex flex-col gap-2 lg:flex-row lg:items-center">
+                <div className="flex flex-wrap gap-2">
+                  {METHODS.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setMethodFilter(item.key)}
+                      className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                        methodFilter === item.key
+                          ? "border-gray-900 bg-gray-900 text-white"
+                          : "bg-white text-gray-700 hover:bg-gray-50"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-col gap-2 sm:flex-row lg:ml-auto">
+                  <select
+                    value={paymentStatusFilter}
+                    onChange={(e) => setPaymentStatusFilter(e.target.value)}
+                    className="w-full sm:w-auto rounded-md border px-3 py-1.5 text-base sm:text-sm focus:outline-none"
+                  >
+                    <option value="ALL">All Statuses</option>
+                    <option value="PAID">Paid</option>
+                    <option value="OUTSTANDING">Outstanding</option>
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Search receipt #, customer, phone..."
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    className="w-full sm:w-72 rounded-md border px-3 py-1.5 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Totals for what is shown below */}
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+              {[
+                { label: "Sales shown", value: historySummary.count, plain: true },
+                { label: "Total", value: historySummary.total },
+                { label: "Cash", value: historySummary.byMethod.CASH },
+                { label: "Card / POS", value: historySummary.byMethod.CARD },
+                { label: "Transfer", value: historySummary.byMethod.TRANSFER },
+                { label: "Unpaid", value: historySummary.unpaid, danger: true },
+              ].map((card) => (
+                <div key={card.label} className="rounded-lg border bg-gray-50 p-2.5">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">{card.label}</p>
+                  <p
+                    className={`mt-0.5 truncate text-sm font-bold ${
+                      card.danger && card.value > 0 ? "text-red-600" : "text-gray-900"
+                    }`}
+                  >
+                    {card.plain ? card.value : formatCurrency(card.value, currency)}
+                  </p>
+                </div>
+              ))}
             </div>
 
             {/* Scrollable Container with Sticky Table Header */}

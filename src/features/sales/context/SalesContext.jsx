@@ -139,6 +139,21 @@ export function SalesProvider({ children }) {
     return () => window.removeEventListener("smartbiz:synced", refresh);
   }, [loadSales]);
 
+  // Download older sales (before the last 90 days saved on the device) for a custom date range
+  const fetchOlderSales = useCallback(async (businessId, fromISO, toISO) => {
+    if (!businessId) return { data: [], error: null };
+
+    const { data, error } = await supabase
+      .from("sales")
+      .select(SALES_SELECT)
+      .eq("business_id", businessId)
+      .gte("created_at", fromISO)
+      .lt("created_at", toISO)
+      .order("created_at", { ascending: false });
+
+    return { data: data || [], error };
+  }, []);
+
   // Save a sale on the device (uploaded automatically later by useNetworkSync)
   const saveSaleOffline = useCallback(async (salePayload) => {
     const offlineSale = {
@@ -247,6 +262,7 @@ export function SalesProvider({ children }) {
         sales,
         loadingSales,
         loadSales,
+        fetchOlderSales,
         addSale,
         updatePaymentStatus,
       }}

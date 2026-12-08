@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useBusiness } from "../../../context/BusinessContext";
 import { useInventory } from "../context/InventoryContext";
 import supabase from "../../../supabase/SupabaseClient";
+import { normalizeBarcode } from "../../../utils/barcode";
 
 function InventoryProducts() {
   const navigate = useNavigate();
@@ -13,7 +14,14 @@ function InventoryProducts() {
   const [restockingId, setRestockingId] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
   const [editingProduct, setEditingProduct] = useState(null);
-  const [editForm, setEditForm] = useState({ name: "", sku: "", cost_price: "", selling_price: "" });
+  const [editForm, setEditForm] = useState({
+    name: "",
+    sku: "",
+    cost_price: "",
+    selling_price: "",
+    reorder_level: "",
+    barcode: "",
+  });
   const [savingEdit, setSavingEdit] = useState(false);
 
   useEffect(() => {
@@ -63,6 +71,8 @@ function InventoryProducts() {
       sku: product.sku || "",
       cost_price: product.cost_price || "",
       selling_price: product.selling_price || "",
+      reorder_level: product.reorder_level ?? "",
+      barcode: product.barcode || "",
     });
   };
 
@@ -70,6 +80,21 @@ function InventoryProducts() {
   const handleSaveEdit = async (e) => {
     e.preventDefault();
     if (!editingProduct) return;
+
+    // A barcode can belong to only one product
+    const newBarcode = String(editForm.barcode || "").trim();
+    if (newBarcode) {
+      const usedBy = (products || []).find(
+        (p) =>
+          p.id !== editingProduct.id &&
+          p.barcode &&
+          normalizeBarcode(p.barcode) === normalizeBarcode(newBarcode)
+      );
+      if (usedBy) {
+        alert(`This barcode is already used by "${usedBy.name}".`);
+        return;
+      }
+    }
 
     try {
       setSavingEdit(true);
@@ -80,6 +105,8 @@ function InventoryProducts() {
           sku: editForm.sku,
           cost_price: parseFloat(editForm.cost_price) || 0,
           selling_price: parseFloat(editForm.selling_price) || 0,
+          reorder_level: Math.max(0, parseInt(editForm.reorder_level, 10) || 0),
+          barcode: newBarcode || null,
         })
         .eq("id", editingProduct.id);
 
@@ -293,6 +320,38 @@ function InventoryProducts() {
                     onChange={(e) => setEditForm({ ...editForm, selling_price: e.target.value })}
                     className="w-full border rounded-md p-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Reorder Level</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={editForm.reorder_level}
+                    onChange={(e) => setEditForm({ ...editForm, reorder_level: e.target.value })}
+                    placeholder="e.g. 10"
+                    className="w-full border rounded-md p-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  <p className="mt-1 text-[10px] text-gray-500">Warn me when stock reaches this number. 0 means 5.</p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Barcode</label>
+                  <input
+                    type="text"
+                    value={editForm.barcode}
+                    onChange={(e) => setEditForm({ ...editForm, barcode: e.target.value })}
+                    onKeyDown={(e) => {
+                      // A scanner presses Enter after the barcode: do not save the form because of it
+                      if (e.key === "Enter") e.preventDefault();
+                    }}
+                    placeholder="Click here, then scan"
+                    className="w-full border rounded-md p-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  <p className="mt-1 text-[10px] text-gray-500">Used to find the product when scanning.</p>
                 </div>
               </div>
 
