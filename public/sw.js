@@ -2,7 +2,7 @@
    Part 1: lets the app open with no internet by keeping a copy of the app files on the device.
    Part 2 (bottom of file): push notifications. Supabase (your data) is never cached here. */
 
-const CACHE = "smartbiz-app-v2";
+const CACHE = "smartbiz-app-v3";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -42,25 +42,29 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-function fetchWithTimeout(request, ms) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timeout")), ms);
-    fetch(request).then(
-      (res) => { clearTimeout(timer); resolve(res); },
-      (err) => { clearTimeout(timer); reject(err); }
-    );
-  });
+function waitFor(ms) {
+  return new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms));
 }
 
+// Opening a page: use the internet when it answers quickly. On a slow connection, show the saved
+// copy straight away, but let the download finish in the background so the NEXT visit is up to date.
 async function handleNavigation(request) {
   const cache = await caches.open(CACHE);
-  try {
-    // On a weak connection, give up after 4 seconds and use the saved copy
-    const res = await fetchWithTimeout(request, 4000);
+
+  const network = fetch(request).then((res) => {
     if (res.ok) cache.put("/index.html", res.clone());
     return res;
+  });
+
+  try {
+    return await Promise.race([network, waitFor(4000)]);
   } catch (err) {
-    return (await cache.match("/index.html")) || Response.error();
+    const saved = await cache.match("/index.html");
+    if (saved) {
+      network.catch(() => {}); // keep updating the saved copy in the background
+      return saved;
+    }
+    return network.catch(() => Response.error());
   }
 }
 
@@ -84,6 +88,9 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // leave Supabase etc. alone
   if (url.pathname.startsWith("/_vercel")) return;
+
+  // The "is there a new version?" check always goes straight to the internet
+  if (url.searchParams.has("__version")) return;
 
   // Never touch the files of the development server (npm run dev), they change all the time
   if (/^\/(@vite|@react-refresh|@id|@fs|src\/|node_modules\/)/.test(url.pathname)) return;
