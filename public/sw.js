@@ -1,117 +1,231 @@
-/* Smart Biz service worker
-   Part 1: lets the app open with no internet by keeping a copy of the app files on the device.
-   Part 2 (bottom of file): push notifications. Supabase (your data) is never cached here. */
 
-const CACHE = "smartbiz-app-v5";
+/*
+ * SmartBiz custom service worker.
+ *
+ * Responsibilities:
+ * 1. Offline application access.
+ * 2. Application asset caching.
+ * 3. Push notifications.
+ * 4. Safe application updates.
+ *
+ * IndexedDB, Dexie and Supabase synchronisation
+ * are managed by the application, not this worker.
+ */
+
+const CACHE = "smartbiz-app-v6";
+
+/* --------------------------------------------------
+   INSTALL
+-------------------------------------------------- */
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE);
-      try {
-        // Save the home page and every script/style file it uses
-        const res = await fetch("/", { cache: "reload" });
-        const html = await res.clone().text();
-        await cache.put("/index.html", res);
 
-        const urls = new Set();
-        const pattern = /(?:src|href)=["'](\/[^"']+)["']/g;
-        let match;
-        while ((match = pattern.exec(html))) {
-          const u = match[1];
-          if (u.startsWith("/assets/") || /\.(js|css|svg|png|webp|ico|webmanifest)$/.test(u)) {
-            urls.add(u);
+      try {
+        const response = await fetch("/", {
+          cache: "reload",
+          credentials: "same-origin",
+        });
+
+        if (response.ok) {
+          const html = await response.clone().text();
+
+          await cache.put("/index.html", response);
+
+          // Find the application's static files.
+          const urls = new Set();
+
+          const pattern =
+            /(?:src|href)=["'](\/[^"']+)["']/g;
+
+          let match;
+
+          while ((match = pattern.exec(html)) !== null) {
+            const url = match[1];
+
+            if (
+              url.startsWith("/assets/") ||
+              /\.(js|css|svg|png|webp|ico|webmanifest)$/i.test(url)
+            ) {
+              urls.add(url);
+            }
           }
+
+          // Cache application assets for offline access.
+          await Promise.all(
+            [...urls].map(async (url) => {
+              try {
+                await cache.add(url);
+              } catch (error) {
+                console.warn(
+                  "Could not cache application asset:",
+                  url
+                );
+              }
+            })
+          );
         }
-        await Promise.all([...urls].map((u) => cache.add(u).catch(() => {})));
-      } catch (err) {
-        // Offline during install: the app will be saved the next time it is opened online
+      } catch (error) {
+        console.warn(
+          "SmartBiz could not download offline files during installation."
+        );
       }
+
+      // Activate the new worker without waiting for old tabs.
       await self.skipWaiting();
     })()
   );
 });
 
+
+/* --------------------------------------------------
+   ACTIVATE
+-------------------------------------------------- */
+
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      const names = await caches.keys();
-      await Promise.all(names.filter((n) => n !== CACHE).map((n) => caches.delete(n)));
+      // Claim open SmartBiz tabs.
       await self.clients.claim();
+
+      console.info("SmartBiz service worker activated.");
     })()
   );
 });
 
+
+/* --------------------------------------------------
+   NAVIGATION
+   Network first, cached page as fallback.
+-------------------------------------------------- */
+
 function waitFor(ms) {
-  return new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms));
+  return new Promise((_, reject) => {
+    setTimeout(
+      () => reject(new Error("Network timeout")),
+      ms
+    );
+  });
 }
 
-// Opening a page: use the internet when it answers quickly. On a slow connection, show the saved
-// copy straight away, but let the download finish in the background so the NEXT visit is up to date.
 async function handleNavigation(request) {
   const cache = await caches.open(CACHE);
 
-  // "no-cache" makes the browser check with the server instead of reusing an old stored page
-  const network = fetch(request.url, { cache: "no-cache", credentials: "same-origin" }).then((res) => {
-    if (res.ok) cache.put("/index.html", res.clone());
-    return res;
+  const network = fetch(request, {
+    cache: "no-store",
+    credentials: "same-origin",
+  }).then(async (response) => {
+    if (
+      response.ok &&
+      response.headers.get("content-type")?.includes("text/html")
+    ) {
+      await cache.put("/index.html", response.clone());
+    }
+
+    return response;
   });
 
   try {
-    return await Promise.race([network, waitFor(4000)]);
-  } catch (err) {
-    const saved = await cache.match("/index.html");
-    if (saved) {
-      network.catch(() => {}); // keep updating the saved copy in the background
-      return saved;
+    return await Promise.race([
+      network,
+      waitFor(4000),
+    ]);
+  } catch (error) {
+    const savedPage = await cache.match("/index.html");
+
+    if (savedPage) {
+      // Let the network request finish in the background.
+      network.catch(() => {});
+
+      return savedPage;
     }
+
     return network.catch(() => Response.error());
   }
 }
 
+
+/* --------------------------------------------------
+   STATIC ASSETS
+-------------------------------------------------- */
+
 async function handleAsset(request) {
   const cache = await caches.open(CACHE);
-  const hit = await cache.match(request);
-  if (hit) return hit;
+
+  const cachedResponse = await cache.match(request);
+
+  if (cachedResponse) {
+    return cachedResponse;
+  }
+
   try {
-    const res = await fetch(request);
-    if (res.ok && res.type === "basic") cache.put(request, res.clone());
-    return res;
-  } catch (err) {
+    const response = await fetch(request);
+
+    if (response.ok && response.type === "basic") {
+      await cache.put(request, response.clone());
+    }
+
+    return response;
+  } catch (error) {
     return Response.error();
   }
 }
 
-self.addEventListener("fetch", (event) => {
-  const req = event.request;
-  if (req.method !== "GET") return;
 
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return; // leave Supabase etc. alone
+/* --------------------------------------------------
+   FETCH HANDLER
+-------------------------------------------------- */
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+
+  if (request.method !== "GET") return;
+
+  const url = new URL(request.url);
+
+  // Never intercept external requests.
+  if (url.origin !== self.location.origin) return;
+
+  // Leave Vercel internal requests alone.
   if (url.pathname.startsWith("/_vercel")) return;
 
-  // The "is there a new version?" check always goes straight to the internet
+  // Version checks must always reach the server.
   if (url.searchParams.has("__version")) return;
 
-  // Never touch the files of the development server (npm run dev), they change all the time
-  if (/^\/(@vite|@react-refresh|@id|@fs|src\/|node_modules\/)/.test(url.pathname)) return;
-
-  if (req.mode === "navigate") {
-    // Only app pages (like /sales or /dashboard) are handled here.
-    // A direct link to a file such as /reset.html or /sw.js goes straight to the internet.
-    if (/\.[a-z0-9]+$/i.test(url.pathname) && url.pathname !== "/index.html") return;
-    event.respondWith(handleNavigation(req));
+  // Development resources must not be cached.
+  if (
+    /^\/(@vite|@react-refresh|@id|@fs|src\/|node_modules\/)/.test(
+      url.pathname
+    )
+  ) {
     return;
   }
-  event.respondWith(handleAsset(req));
+
+  // Application page navigation.
+  if (request.mode === "navigate") {
+    event.respondWith(handleNavigation(request));
+    return;
+  }
+
+  // Only cache application static assets.
+  const isStaticAsset =
+    url.pathname.startsWith("/assets/") ||
+    /\.(js|css|svg|png|webp|jpg|jpeg|ico|webmanifest)$/i.test(
+      url.pathname
+    );
+
+  if (isStaticAsset) {
+    event.respondWith(handleAsset(request));
+  }
 });
 
 
-/* ------------------------------------------------------------------
-   PUSH NOTIFICATIONS (your original code, unchanged)
-   ------------------------------------------------------------------ */
+/* --------------------------------------------------
+   PUSH NOTIFICATIONS
+-------------------------------------------------- */
 
-// Listen for incoming background push events from Supabase
 self.addEventListener("push", (event) => {
   if (!event.data) return;
 
@@ -119,39 +233,70 @@ self.addEventListener("push", (event) => {
     const data = event.data.json();
 
     const title = data.title || "SmartBiz Summary";
+
     const options = {
       body: data.body || "Your weekly report is available.",
-      icon: "/logo192.png", // Replace with your app icon path in /public
+
+      icon: "/logo192.png",
       badge: "/logo192.png",
+
       data: {
         url: data.url || "/sales",
       },
     };
 
-    event.waitUntil(self.registration.showNotification(title, options));
+    event.waitUntil(
+      self.registration.showNotification(title, options)
+    );
   } catch (error) {
-    console.error("Error processing push notification payload:", error);
+    console.error(
+      "Error processing push notification:",
+      error
+    );
   }
 });
 
-// Handle clicking on the notification banner
+
+/* --------------------------------------------------
+   NOTIFICATION CLICK
+-------------------------------------------------- */
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
 
-  const targetUrl = event.notification.data?.url || "/";
+  const targetUrl =
+    event.notification.data?.url || "/sales";
 
   event.waitUntil(
-    clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
-      // If SmartBiz tab is already open, focus it
+    (async () => {
+      const target = new URL(
+        targetUrl,
+        self.location.origin
+      );
+
+      // Notifications should only open SmartBiz pages.
+      if (target.origin !== self.location.origin) {
+        return;
+      }
+
+      const windowClients = await self.clients.matchAll({
+        type: "window",
+        includeUncontrolled: true,
+      });
+
       for (const client of windowClients) {
-        if (client.url.includes(targetUrl) && "focus" in client) {
+        if (
+          new URL(client.url).origin === self.location.origin &&
+          "focus" in client
+        ) {
+          await client.navigate(target.href);
           return client.focus();
         }
       }
-      // Otherwise open a new tab/window
-      if (clients.openWindow) {
-        return clients.openWindow(targetUrl);
+
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(target.href);
       }
-    })
+    })()
   );
 });
