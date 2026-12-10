@@ -9,12 +9,14 @@ import "./index.css";
 import AppProviders from "./providers/AppProviders";
 import { registerServiceWorker } from "./offline/registerServiceWorker";
 import UpdateBanner from "./components/UpdateBanner";
+import VersionTag from "./components/VersionTag";
 
 ReactDOM.createRoot(document.getElementById("root")).render(
   <AppProviders>
     <RouterProvider router={router} />
     <Analytics />
     <UpdateBanner />
+    <VersionTag />
   </AppProviders>
 );
 

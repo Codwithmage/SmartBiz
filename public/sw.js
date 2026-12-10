@@ -2,7 +2,7 @@
    Part 1: lets the app open with no internet by keeping a copy of the app files on the device.
    Part 2 (bottom of file): push notifications. Supabase (your data) is never cached here. */
 
-const CACHE = "smartbiz-app-v3";
+const CACHE = "smartbiz-app-v5";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -51,7 +51,8 @@ function waitFor(ms) {
 async function handleNavigation(request) {
   const cache = await caches.open(CACHE);
 
-  const network = fetch(request).then((res) => {
+  // "no-cache" makes the browser check with the server instead of reusing an old stored page
+  const network = fetch(request.url, { cache: "no-cache", credentials: "same-origin" }).then((res) => {
     if (res.ok) cache.put("/index.html", res.clone());
     return res;
   });
@@ -96,6 +97,9 @@ self.addEventListener("fetch", (event) => {
   if (/^\/(@vite|@react-refresh|@id|@fs|src\/|node_modules\/)/.test(url.pathname)) return;
 
   if (req.mode === "navigate") {
+    // Only app pages (like /sales or /dashboard) are handled here.
+    // A direct link to a file such as /reset.html or /sw.js goes straight to the internet.
+    if (/\.[a-z0-9]+$/i.test(url.pathname) && url.pathname !== "/index.html") return;
     event.respondWith(handleNavigation(req));
     return;
   }
