@@ -1,5 +1,6 @@
 // src/features/reports/pages/ReportsPage.jsx
 import { useState, useEffect, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
 import { useBusiness } from "../../../context/BusinessContext";
 import { fetchReportData } from "../services/reportsService";
 import { exportToCSV } from "../utils/exportUtils";
@@ -14,6 +15,7 @@ const REPORT_TABS = [
 ];
 
 export default function ReportsPage() {
+  const navigate = useNavigate();
   const { business } = useBusiness();
   const [activeTab, setActiveTab] = useState("sales");
   const [preset, setPreset] = useState("this_month");
@@ -73,16 +75,25 @@ export default function ReportsPage() {
           <p className="text-sm text-gray-500">Track and export business performance metrics.</p>
         </div>
 
-        {/* Hide Export button on the Analytics tab */}
-        {activeTab !== "analytics" && (
+        <div className="flex flex-wrap gap-2">
           <button
-            onClick={handleExport}
-            disabled={!reportData.length || loading}
-            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white font-semibold rounded-lg shadow transition text-sm flex items-center justify-center gap-2"
+            onClick={() => navigate("/reports/profit-loss")}
+            className="px-4 py-2 bg-white hover:bg-gray-50 border border-gray-300 text-gray-800 font-semibold rounded-lg shadow-sm transition text-sm flex items-center justify-center gap-2"
           >
-            📥 Export CSV
+            📄 Monthly Profit &amp; Loss
           </button>
-        )}
+
+          {/* Hide Export button on the Analytics tab */}
+          {activeTab !== "analytics" && (
+            <button
+              onClick={handleExport}
+              disabled={!reportData.length || loading}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white font-semibold rounded-lg shadow transition text-sm flex items-center justify-center gap-2"
+            >
+              📥 Export CSV
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Tabs */}

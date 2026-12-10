@@ -27,6 +27,7 @@ import { CategoryProvider } from "../context/CategoryContext";
 import SalesPage from "../features/sales/pages/SalesPage";
 import ExpensesPage from "../features/expenses/pages/ExpensesPage";
 import ReportsPage from "../features/reports/pages/ReportsPage";
+import ProfitLossPage from "../features/reports/pages/ProfitLossPage";
 import SettingsPage from "../features/settings/SettingsPage";
 import TeamPage from "../features/teams/pages/TeamPage";
 
@@ -163,6 +164,14 @@ const router = createBrowserRouter([
         element: (
           <ProtectedRoute allowedRoles={["OWNER"]} fallbackPath="/sales">
             <ReportsPage />
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: "/reports/profit-loss",
+        element: (
+          <ProtectedRoute allowedRoles={["OWNER"]} fallbackPath="/sales">
+            <ProfitLossPage />
           </ProtectedRoute>
         ),
       },
