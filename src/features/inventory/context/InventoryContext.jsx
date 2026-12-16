@@ -13,6 +13,7 @@ import { isNetworkError } from "../../../offline/cache";
 import {
   getProducts,
   getCategories,
+  createCategory as createCategoryService,
   createProduct as createProductService,
   updateCategory as updateCategoryService,
   deleteCategory as deleteCategoryService,
@@ -93,6 +94,15 @@ function InventoryProvider({ children }) {
         }
       }
 
+      // Show what is already on the device straight away, then refresh it from the server
+      if (productsRef.current.length === 0) {
+        const quick = await readDeviceProducts(businessId);
+        if (quick.length > 0) {
+          showProducts(quick);
+          setLoadingProducts(false);
+        }
+      }
+
       // 2. Download from the server
       const { data, error } = await getProducts(businessId);
 
@@ -143,69 +153,154 @@ function InventoryProvider({ children }) {
   // After offline work has been uploaded, download the real stock once
   useEffect(() => {
     const refresh = () => {
-      if (lastBusinessId.current) loadProducts(lastBusinessId.current);
+      if (lastBusinessId.current) {
+        loadProducts(lastBusinessId.current);
+        loadCategories(lastBusinessId.current);
+      }
     };
     window.addEventListener("smartbiz:synced", refresh);
     return () => window.removeEventListener("smartbiz:synced", refresh);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadProducts]);
+
+  const lastCategoryDownload = useRef({});
+
+  // Categories saved on the device, A to Z
+  const readDeviceCategories = async (businessId) => {
+    if (!offlineDb?.categories) return [];
+    const rows = await offlineDb.categories.where({ business_id: businessId }).toArray();
+    return rows.sort((x, y) => String(x.name || "").localeCompare(String(y.name || "")));
+  };
 
   /**
    * Load Categories with Offline Support
+   * options.maxAgeMs -> skip the download if categories were downloaded less than this long ago
    */
-  const loadCategories = useCallback(async (businessId) => {
+  const loadCategories = useCallback(async (businessId, options = {}) => {
     if (!businessId) {
       setCategories([]);
       return [];
     }
 
+    const { maxAgeMs = 0 } = options;
+    const isFresh =
+      maxAgeMs > 0 && Date.now() - (lastCategoryDownload.current[businessId] || 0) < maxAgeMs;
+
     setLoadingCategories(true);
 
     try {
-      // 1. OFFLINE FLOW: Load categories from local Dexie database
-      if (!navigator.onLine) {
-        let localCategories = [];
-        if (offlineDb?.categories) {
-          localCategories = await offlineDb.categories
-            .where({ business_id: businessId })
-            .toArray();
-        }
-        setCategories(localCategories || []);
+      // Show the copy on the device straight away
+      const local = await readDeviceCategories(businessId);
+      if (local.length > 0) {
+        setCategories(local);
         setLoadingCategories(false);
-        return localCategories || [];
       }
 
-      // 2. ONLINE FLOW: Fetch categories from service
+      if (!navigator.onLine || isFresh) {
+        setCategories(local);
+        setLoadingCategories(false);
+        return local;
+      }
+
+      // Download the latest from the server
       const { data, error } = await getCategories(businessId);
 
       if (error) throw error;
 
       if (data) {
-        // Keep a fresh copy on the device
-        if (offlineDb?.categories) {
-          const existing = await offlineDb.categories
-            .where({ business_id: businessId })
-            .toArray();
-          await offlineDb.categories.bulkDelete(existing.map((c) => c.id));
-          await offlineDb.categories.bulkPut(data);
-        }
-        setCategories(data);
+        // Replace the downloaded copies, but never a category still waiting to upload
+        const waiting = local.filter((cat) => cat.synced === 0);
+        const oldKeys = local.filter((cat) => cat.synced !== 0).map((cat) => cat.id);
+        await offlineDb.categories.bulkDelete(oldKeys);
+        await offlineDb.categories.bulkPut(data.map((cat) => ({ ...cat, synced: 1 })));
+        lastCategoryDownload.current[businessId] = Date.now();
+
+        const merged = [...waiting, ...data].sort((x, y) =>
+          String(x.name || "").localeCompare(String(y.name || ""))
+        );
+        setCategories(merged);
+        setLoadingCategories(false);
+        return merged;
       }
 
       setLoadingCategories(false);
-      return data || [];
+      return local;
     } catch (err) {
-      console.error("Error loading categories:", err);
+      console.error("Error loading categories, using the copy on the device:", err);
 
-      // Fallback to local Dexie database safely if network request fails
       let localFallback = [];
-      if (offlineDb?.categories) {
-        localFallback = await offlineDb.categories
-          .where({ business_id: businessId })
-          .toArray();
+      try {
+        localFallback = await readDeviceCategories(businessId);
+      } catch (e) {
+        localFallback = [];
       }
-      setCategories(localFallback || []);
+      setCategories(localFallback);
       setLoadingCategories(false);
-      return localFallback || [];
+      return localFallback;
+    }
+  }, []);
+
+  // Save a new category on the device (uploaded automatically when the internet is back)
+  const saveCategoryOffline = async (businessId, name, description) => {
+    const local = {
+      id: makeOfflineId(),
+      business_id: businessId,
+      name,
+      description: description || null,
+      created_at: new Date().toISOString(),
+      synced: 0,
+      attempts: 0,
+    };
+    await offlineDb.categories.add(local);
+    setCategories((prev) =>
+      [...prev, local].sort((x, y) => String(x.name || "").localeCompare(String(y.name || "")))
+    );
+    return { data: local, error: null };
+  };
+
+  /**
+   * Add Category (saved on the device when there is no internet)
+   */
+  const addCategory = useCallback(async (businessId, formData) => {
+    const name = String(formData?.name || "").trim();
+    const description = String(formData?.description || "").trim();
+
+    if (!businessId) return { data: null, error: { message: "Business not found. Please refresh." } };
+    if (!name) return { data: null, error: { message: "Category name cannot be empty." } };
+
+    // A category name can be used only once
+    const existing = await readDeviceCategories(businessId);
+    if (existing.some((cat) => String(cat.name || "").trim().toLowerCase() === name.toLowerCase())) {
+      return { data: null, error: { message: `A category named "${name}" already exists.` } };
+    }
+
+    try {
+      if (!(await hasInternet())) {
+        return await saveCategoryOffline(businessId, name, description);
+      }
+
+      const { data, error } = await createCategoryService({
+        ...formData,
+        name,
+        description: description || null,
+        business_id: businessId,
+      });
+
+      if (error) {
+        if (isNetworkError(error)) return await saveCategoryOffline(businessId, name, description);
+        return { data: null, error };
+      }
+
+      if (data) {
+        await offlineDb.categories.put({ ...data, synced: 1 });
+        setCategories((prev) =>
+          [...prev, data].sort((x, y) => String(x.name || "").localeCompare(String(y.name || "")))
+        );
+      }
+      return { data, error: null };
+    } catch (err) {
+      if (isNetworkError(err)) return await saveCategoryOffline(businessId, name, description);
+      return { data: null, error: err };
     }
   }, []);
 
@@ -213,6 +308,23 @@ function InventoryProvider({ children }) {
    * Update Category
    */
   const updateCategory = useCallback(async (id, updates) => {
+    // A category that has not uploaded yet can be changed on the device
+    if (String(id).startsWith("offline_")) {
+      await offlineDb.categories.update(id, updates);
+      setCategories((previous) =>
+        previous.map((category) => (category.id === id ? { ...category, ...updates } : category))
+      );
+      return { data: { id, ...updates }, error: null };
+    }
+
+    // A saved category needs the internet (no long waiting before telling you)
+    if (!navigator.onLine) {
+      return {
+        data: null,
+        error: { message: "You are offline. Editing a saved category needs the internet." },
+      };
+    }
+
     const { data, error } = await updateCategoryService(id, updates);
 
     if (!error) {
@@ -234,6 +346,29 @@ function InventoryProvider({ children }) {
    * Delete Category
    */
   const deleteCategory = useCallback(async (id) => {
+    // A category that has not uploaded yet can be removed from the device
+    if (String(id).startsWith("offline_")) {
+      const waitingProducts = (await offlineDb.products.toArray()).filter(
+        (p) => p.synced === 0 && p.category_id === id
+      );
+      if (waitingProducts.length > 0) {
+        return {
+          data: null,
+          error: { message: "A product you added offline uses this category, so it cannot be deleted yet." },
+        };
+      }
+      await offlineDb.categories.delete(id);
+      setCategories((previous) => previous.filter((category) => category.id !== id));
+      return { data: null, error: null };
+    }
+
+    if (!navigator.onLine) {
+      return {
+        data: null,
+        error: { message: "You are offline. Deleting a saved category needs the internet." },
+      };
+    }
+
     const { data, error } = await deleteCategoryService(id);
 
     if (!error) {
@@ -350,6 +485,7 @@ function InventoryProvider({ children }) {
         creatingProduct,
         loadProducts,
         loadCategories,
+        addCategory,
         updateCategory,
         deleteCategory,
         createProduct,

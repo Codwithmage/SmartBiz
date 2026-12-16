@@ -80,7 +80,7 @@ function SalesPage() {
 
   const businessId = business?.id;
 
-  const [activeTab, setActiveTab] = useState("OVERVIEW_HISTORY");
+  const [activeTab, setActiveTab] = useState("NEW_SALE");
   const [selectedSale, setSelectedSale] = useState(null);
   const [historySearch, setHistorySearch] = useState("");
   const [paymentStatusFilter, setPaymentStatusFilter] = useState("ALL");
@@ -342,7 +342,8 @@ function SalesPage() {
     if (data && data[0]) {
       setSelectedSale(data[0]);
     } else {
-      setActiveTab("OVERVIEW_HISTORY");
+      // Stay on New Sale so the next customer can be served straight away
+      setScanMessage({ type: "success", text: "Sale completed ✓" });
     }
   };
 
@@ -568,26 +569,26 @@ function SalesPage() {
           </p>
         </div>
 
-        <div className="flex w-full sm:w-auto rounded-lg bg-gray-100 p-1">
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <button
+            onClick={() => setActiveTab("NEW_SALE")}
+            className={`flex-1 sm:flex-initial rounded-lg px-5 py-2.5 text-sm font-semibold transition ${
+              activeTab === "NEW_SALE"
+                ? "bg-blue-600 text-white shadow-sm"
+                : "bg-blue-50 text-blue-700 hover:bg-blue-100"
+            }`}
+          >
+            🛒 New Sale
+          </button>
           <button
             onClick={() => setActiveTab("OVERVIEW_HISTORY")}
-            className={`flex-1 sm:flex-initial rounded-md px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium transition ${
+            className={`rounded-lg px-3 py-2 text-xs sm:text-sm font-medium transition ${
               activeTab === "OVERVIEW_HISTORY"
-                ? "bg-white text-gray-900 shadow-sm"
-                : "text-gray-600 hover:text-gray-900"
+                ? "bg-gray-900 text-white"
+                : "text-gray-500 hover:bg-gray-100 hover:text-gray-900"
             }`}
           >
             Overview & History
-          </button>
-          <button
-            onClick={() => setActiveTab("NEW_SALE")}
-            className={`flex-1 sm:flex-initial rounded-md px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium transition ${
-              activeTab === "NEW_SALE"
-                ? "bg-blue-600 text-white shadow-sm"
-                : "text-gray-600 hover:text-gray-900"
-            }`}
-          >
-            + New Sale
           </button>
         </div>
       </div>

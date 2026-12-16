@@ -45,12 +45,29 @@ async function readWaiting() {
     });
   }
 
+  // Categories have no "synced" index, so they are read differently
+  const categoryRows = (await offlineDb.categories.toArray()).filter((row) => row.synced === 0);
+  categoryRows.forEach((row) => {
+    const hasProblem = !!row.sync_error || (row.attempts || 0) >= MAX_ATTEMPTS;
+    if (hasProblem) {
+      problems.push({
+        table: "categories",
+        id: row.id,
+        name: describeRow("categories", row),
+        error: row.sync_error || "The upload failed.",
+      });
+    } else {
+      others += 1;
+    }
+  });
+
   return { sales, others, problems };
 }
 
 function friendlyError(problem) {
   const text = problem.error || "";
-  const kind = problem.table === "services" ? "service" : "product";
+  const kind =
+    problem.table === "services" ? "service" : problem.table === "categories" ? "category" : "product";
 
   if (/idx_products_business_name|duplicate key/i.test(text)) {
     return `A ${kind} named "${problem.name}" already exists (it may have been removed earlier).`;
@@ -231,7 +248,10 @@ function OfflineBanner() {
           {notice && <p className="rounded bg-amber-100 p-2 text-xs text-amber-900">{notice}</p>}
 
           {problems.map((problem) => {
-            const canFix = problem.table === "products" || problem.table === "services";
+            const canFix =
+              problem.table === "products" ||
+              problem.table === "services" ||
+              problem.table === "categories";
             const canDiscard = problem.table !== "sales";
 
             return (

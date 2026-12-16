@@ -1,9 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useBusiness } from "../../../context/BusinessContext";
 import { useInventory } from "../context/InventoryContext";
 import supabase from "../../../supabase/SupabaseClient";
 import { normalizeBarcode } from "../../../utils/barcode";
+
+const PAGE_SIZE = 30; // products shown at a time
+
+// A product is "low" at its own reorder level, or at 5 if none is set
+const qtyOf = (product) => Number(product.quantity ?? product.initial_quantity ?? 0);
+const limitOf = (product) => (Number(product.reorder_level) > 0 ? Number(product.reorder_level) : 5);
 
 function InventoryProducts() {
   const navigate = useNavigate();
@@ -24,10 +30,59 @@ function InventoryProducts() {
   });
   const [savingEdit, setSavingEdit] = useState(false);
 
+  // Search and filters
+  const [search, setSearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("ALL");
+  const [stockFilter, setStockFilter] = useState("ALL"); // ALL | LOW | OUT
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+
   useEffect(() => {
     if (!business) return;
-    loadProducts(business.id);
+    // Shows the saved list at once; downloads again only if it is older than 5 minutes
+    loadProducts(business.id, { maxAgeMs: 5 * 60 * 1000 });
   }, [business, loadProducts]);
+
+  // Start from the first page again whenever the search or a filter changes
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [search, categoryFilter, stockFilter]);
+
+  const categoryNames = useMemo(() => {
+    const names = new Set();
+    products.forEach((product) => {
+      if (product.categories?.name) names.add(product.categories.name);
+    });
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }, [products]);
+
+  const filteredProducts = useMemo(() => {
+    const query = search.trim().toLowerCase();
+
+    return products.filter((product) => {
+      if (query) {
+        const haystack = `${product.name || ""} ${product.sku || ""} ${product.barcode || ""}`.toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+
+      if (categoryFilter === "NONE" && product.categories?.name) return false;
+      if (
+        categoryFilter !== "ALL" &&
+        categoryFilter !== "NONE" &&
+        product.categories?.name !== categoryFilter
+      ) {
+        return false;
+      }
+
+      const qty = qtyOf(product);
+      if (stockFilter === "OUT" && qty > 0) return false;
+      if (stockFilter === "LOW" && !(qty > 0 && qty <= limitOf(product))) return false;
+
+      return true;
+    });
+  }, [products, search, categoryFilter, stockFilter]);
+
+  const visibleProducts = filteredProducts.slice(0, visibleCount);
+  const hasFilters = search !== "" || categoryFilter !== "ALL" || stockFilter !== "ALL";
 
   // Quick Restock Action
   const handleRestock = async (product) => {
@@ -148,7 +203,7 @@ function InventoryProducts() {
     }
   };
 
-  if (loadingProducts) {
+  if (loadingProducts && products.length === 0) {
     return (
       <div className="flex items-center justify-center py-20">
         <h2 className="text-xl font-semibold text-gray-600">Loading Products...</h2>
@@ -189,6 +244,55 @@ function InventoryProducts() {
         </div>
       ) : (
         <div className="rounded-xl bg-white shadow border overflow-hidden">
+          {/* Search and filters */}
+          <div className="flex flex-col gap-2 border-b p-3 sm:flex-row sm:items-center">
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search by name, SKU or barcode..."
+              className="w-full rounded-lg border px-3 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 sm:max-w-sm"
+            />
+
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="rounded-lg border px-3 py-2 text-base sm:text-sm focus:outline-none"
+            >
+              <option value="ALL">All categories</option>
+              {categoryNames.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+              <option value="NONE">No category</option>
+            </select>
+
+            <select
+              value={stockFilter}
+              onChange={(e) => setStockFilter(e.target.value)}
+              className="rounded-lg border px-3 py-2 text-base sm:text-sm focus:outline-none"
+            >
+              <option value="ALL">All stock levels</option>
+              <option value="LOW">Low stock</option>
+              <option value="OUT">Out of stock</option>
+            </select>
+
+            {hasFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch("");
+                  setCategoryFilter("ALL");
+                  setStockFilter("ALL");
+                }}
+                className="text-xs font-semibold text-blue-600 hover:underline"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm min-w-[700px]">
               <thead className="bg-gray-50 border-b text-gray-600 uppercase text-xs font-semibold">
@@ -204,7 +308,15 @@ function InventoryProducts() {
               </thead>
 
               <tbody className="divide-y divide-gray-100">
-                {products.map((product) => (
+                {filteredProducts.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="p-8 text-center text-sm text-gray-500">
+                      No products match your search.
+                    </td>
+                  </tr>
+                )}
+
+                {visibleProducts.map((product) => (
                   <tr key={product.id} className="hover:bg-gray-50/50">
                     <td className="p-4 font-mono text-xs text-gray-500">
                       {product.sku || "-"}
@@ -221,12 +333,12 @@ function InventoryProducts() {
                     <td className="p-4">
                       <span
                         className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                          product.quantity <= 5
+                          qtyOf(product) <= limitOf(product)
                             ? "bg-red-100 text-red-800"
                             : "bg-green-100 text-green-800"
                         }`}
                       >
-                        {product.quantity} in stock
+                        {qtyOf(product)} in stock
                       </span>
                     </td>
 
@@ -266,6 +378,25 @@ function InventoryProducts() {
                 ))}
               </tbody>
             </table>
+          </div>
+
+          {/* How many are shown, and a button for the rest */}
+          <div className="flex flex-col items-center gap-2 border-t p-4 text-sm text-gray-600 sm:flex-row sm:justify-between">
+            <span>
+              Showing {visibleProducts.length} of {filteredProducts.length}{" "}
+              {filteredProducts.length === 1 ? "product" : "products"}
+              {filteredProducts.length !== products.length ? ` (out of ${products.length})` : ""}
+            </span>
+
+            {visibleCount < filteredProducts.length && (
+              <button
+                type="button"
+                onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
+                className="rounded-lg border bg-white px-4 py-2 text-sm font-semibold text-blue-600 hover:bg-blue-50"
+              >
+                Show {Math.min(PAGE_SIZE, filteredProducts.length - visibleCount)} more
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -28,7 +28,8 @@ function CategoriesPage() {
 
   useEffect(() => {
     if (businessId) {
-      loadCategories(businessId);
+      // Shows the saved list at once; downloads again only if it is older than 2 minutes
+      loadCategories(businessId, { maxAgeMs: 2 * 60 * 1000 });
     }
   }, [businessId, loadCategories]);
 
@@ -103,7 +104,7 @@ function CategoriesPage() {
         </Link>
       </div>
 
-      {loadingCategories ? (
+      {loadingCategories && categories.length === 0 ? (
         <div className="rounded-lg border p-6 text-gray-500">
           Loading categories...
         </div>
@@ -141,6 +142,11 @@ function CategoriesPage() {
                 <tr key={category.id} className="hover:bg-gray-50">
                   <td className="px-4 py-3 font-medium text-gray-900">
                     {category.name}
+                    {(category.synced === 0 || category.synced === false) && (
+                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                        Waiting to upload
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-3 text-gray-500">
                     {category.description || "-"}

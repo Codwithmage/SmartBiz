@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import ProductForm from "../components/ProductForm";
@@ -8,6 +8,7 @@ import { useNotification } from "../../notifications/context/NotificationContext
 import { useBusiness } from "../../../context/BusinessContext";
 import { useAuth } from "../../../context/AuthContext";
 import { normalizeBarcode } from "../../../utils/barcode";
+import productInitialValues from "../utils/productInitialValues";
 
 function AddProduct() {
   const navigate = useNavigate();
@@ -25,6 +26,10 @@ function AddProduct() {
   const { showNotification } = useNotification();
 
   const businessId = business?.id;
+
+  // The form is emptied after each product so the next one can be added straight away
+  const [formValues, setFormValues] = useState(productInitialValues);
+  const [addedCount, setAddedCount] = useState(0);
 
   // Load categories automatically when businessId is available
   useEffect(() => {
@@ -105,19 +110,46 @@ function AddProduct() {
           : "Product created successfully.",
     });
 
-    navigate("/inventory");
+    // Stay on this page for the next product (keeping the same category and unit)
+    setAddedCount((count) => count + 1);
+    setFormValues({
+      ...productInitialValues,
+      categoryId: values.categoryId,
+      unit: values.unit,
+      customUnit: values.customUnit,
+    });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    setTimeout(() => document.getElementById("name")?.focus(), 150);
   };
 
   return (
     <div>
-      <div className="mb-8">
-        <h1 className="text-3xl font-bold">Add Product</h1>
-        <p className="mt-2 text-gray-600">
-          Add a new product to your inventory.
-        </p>
+      <div className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div>
+          <h1 className="text-3xl font-bold">Add Product</h1>
+          <p className="mt-2 text-gray-600">
+            Add a new product to your inventory. The form clears after each product so you can keep adding.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          {addedCount > 0 && (
+            <span className="rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-800">
+              {addedCount} added
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => navigate("/inventory/products")}
+            className="rounded-lg border bg-white px-4 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+          >
+            {addedCount > 0 ? "Done: view products" : "View products"}
+          </button>
+        </div>
       </div>
 
       <ProductForm
+        initialValues={formValues}
         categories={categories}
         loading={creatingProduct}
         onSubmit={handleSubmit}

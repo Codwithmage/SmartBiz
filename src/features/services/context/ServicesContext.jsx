@@ -51,6 +51,13 @@ export function ServicesProvider({ children }) {
         return local;
       }
 
+      // Show the saved copy straight away while the latest is downloaded
+      const quick = await readLocalServices(businessId);
+      if (quick.length > 0) {
+        setServices(quick);
+        setLoadingServices(false);
+      }
+
       // ONLINE: fetch from Supabase
       const { data, error } = await supabase
         .from("services")

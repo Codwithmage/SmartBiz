@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { useServices } from "../../services/context/ServicesContext";
 import { useBusiness } from "../../../context/BusinessContext";
 import supabase from "../../../supabase/SupabaseClient";
+import { offlineDb } from "../../../db/offlineDb";
 
 function ServicesPage() {
   const { services = [], loadingServices = false, loadServices, addService } = useServices() || {};
@@ -60,7 +61,8 @@ function ServicesPage() {
     async function initServices() {
       const activeId = await resolveBusinessId();
       if (activeId && typeof loadServices === "function") {
-        loadServices(activeId);
+        // Shows the saved list at once; downloads again only if it is older than 2 minutes
+        loadServices(activeId, { maxAgeMs: 2 * 60 * 1000 });
       }
     }
     initServices();
@@ -112,10 +114,6 @@ function ServicesPage() {
       setName("");
       setPrice("");
       setIsModalOpen(false);
-      
-      if (typeof loadServices === "function") {
-        loadServices(activeId);
-      }
     } catch (err) {
       console.error("Error saving service:", err);
       setErrorMsg(err.message || "Failed to save service to database.");
@@ -136,8 +134,29 @@ function ServicesPage() {
     e.preventDefault();
     if (!editingService) return;
 
+    const isWaitingToUpload = String(editingService.id).startsWith("offline_");
+
+    // A saved service needs the internet (no long waiting before telling you)
+    if (!isWaitingToUpload && !navigator.onLine) {
+      alert("You are offline. Editing a saved service needs the internet.");
+      return;
+    }
+
     try {
       setSavingEdit(true);
+
+      // A service that has not uploaded yet is changed on this device
+      if (isWaitingToUpload) {
+        await offlineDb.services.update(editingService.id, {
+          name: editName,
+          price: parseFloat(editPrice) || 0,
+        });
+        setEditingService(null);
+        const localId = await resolveBusinessId();
+        if (localId && typeof loadServices === "function") loadServices(localId);
+        return;
+      }
+
       const { error } = await supabase
         .from("services")
         .update({
@@ -167,8 +186,24 @@ function ServicesPage() {
     );
     if (!confirmDelete) return;
 
+    const isWaitingToUpload = String(service.id).startsWith("offline_");
+
+    if (!isWaitingToUpload && !navigator.onLine) {
+      alert("You are offline. Removing a saved service needs the internet.");
+      return;
+    }
+
     try {
       setDeletingId(service.id);
+
+      // A service that has not uploaded yet is simply removed from this device
+      if (isWaitingToUpload) {
+        await offlineDb.services.delete(service.id);
+        const localId = await resolveBusinessId();
+        if (localId && typeof loadServices === "function") loadServices(localId);
+        return;
+      }
+
       const { error } = await supabase
         .from("services")
         .update({ is_active: false })
@@ -209,7 +244,7 @@ function ServicesPage() {
 
       {/* Services Table */}
       <div className="bg-white rounded-lg shadow overflow-hidden">
-        {loadingServices ? (
+        {loadingServices && uniqueActiveServices.length === 0 ? (
           <div className="p-8 text-center text-gray-500">Loading services...</div>
         ) : uniqueActiveServices.length === 0 ? (
           <div className="p-8 text-center text-gray-500">
@@ -227,7 +262,14 @@ function ServicesPage() {
             <tbody>
               {uniqueActiveServices.map((service) => (
                 <tr key={service.id} className="border-b hover:bg-gray-50 transition-colors">
-                  <td className="py-3 px-4 text-gray-800 font-medium">{service.name}</td>
+                  <td className="py-3 px-4 text-gray-800 font-medium">
+                    {service.name}
+                    {(service.synced === 0 || service.synced === false) && (
+                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                        Waiting to upload
+                      </span>
+                    )}
+                  </td>
                   <td className="py-3 px-4 text-blue-600 font-semibold">
                     ₦{Number(service.price || 0).toLocaleString()}
                   </td>

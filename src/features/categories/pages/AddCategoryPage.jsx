@@ -1,21 +1,23 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { useCategory } from "../../../context/CategoryContext";
+import { useInventory } from "../../inventory/context/InventoryContext";
+import { useBusiness } from "../../../context/BusinessContext";
 
 import CategoryForm from "../components/CategoryForm";
 
 function AddCategoryPage() {
   const navigate = useNavigate();
 
-  const { addCategory } = useCategory();
+  const { addCategory } = useInventory();
+  const { business } = useBusiness();
 
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (formData) => {
     setLoading(true);
 
-    const { error } = await addCategory(formData);
+    const { error } = await addCategory(business?.id, formData);
 
     setLoading(false);
 
