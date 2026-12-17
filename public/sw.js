@@ -12,7 +12,7 @@
  * are managed by the application, not this worker.
  */
 
-const CACHE = "smartbiz-app-v6";
+const CACHE = "smartbiz-app-v8";
 
 /* --------------------------------------------------
    INSTALL
@@ -87,6 +87,12 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
+      // Remove saved copies left by older versions of the app.
+      const names = await caches.keys();
+      await Promise.all(
+        names.filter((name) => name !== CACHE).map((name) => caches.delete(name))
+      );
+
       // Claim open SmartBiz tabs.
       await self.clients.claim();
 
@@ -203,8 +209,15 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // The install manifest must always come fresh from the internet
+  if (url.pathname === "/manifest.webmanifest") return;
+
   // Application page navigation.
   if (request.mode === "navigate") {
+    // Only app pages (like /sales) are handled here. A direct link to a file such as
+    // /reset.html goes straight to the internet so it can never replace the saved app page.
+    if (/\.[a-z0-9]+$/i.test(url.pathname) && url.pathname !== "/index.html") return;
+
     event.respondWith(handleNavigation(request));
     return;
   }

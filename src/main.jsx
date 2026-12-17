@@ -5,6 +5,7 @@ import { Analytics } from "@vercel/analytics/react";
 
 import router from "./app/router";
 import "./index.css";
+import "./offline/installPrompt"; // catches the browser's "install" offer early
 
 import AppProviders from "./providers/AppProviders";
 import { registerServiceWorker } from "./offline/registerServiceWorker";

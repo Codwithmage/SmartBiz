@@ -6,6 +6,7 @@ import { logoutUser } from "../../features/auth/services/authService";
 
 import Sidebar from "./Sidebar";
 import OfflineBanner from "./OfflineBanner";
+import InstallAppButton from "./InstallAppButton";
 
 function AppLayout() {
   const navigate = useNavigate();
@@ -42,7 +43,9 @@ function AppLayout() {
           </h1>
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3 sm:gap-4">
+          <InstallAppButton />
+
           <span className="hidden text-gray-600 sm:block text-sm">
             {business?.business_name || business?.name}
           </span>
